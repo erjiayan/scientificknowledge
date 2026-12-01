@@ -1,0 +1,291 @@
+
+-- ============================================================
+-- SCHCOM | KCI RIGOROUS VALIDATION | PART A
+-- Period: 2000-2025
+--
+-- Universes:
+--   All
+--   CWTS_Core
+--   CWTS_Core_Fixed26
+--
+-- Does not read original reference_edges or OpenAlex works.
+-- ============================================================
+
+-- ------------------------------------------------------------
+-- 0. Validate panel and paper identities
+-- ------------------------------------------------------------
+
+ASSERT (
+  SELECT COUNT(*) = COUNT(DISTINCT work_id)
+  FROM `aiwriting-488923.schcom.paper_metrics`
+) AS 'Duplicate work IDs in paper_metrics';
+
+ASSERT (
+  SELECT COUNT(*) = COUNT(DISTINCT source_id)
+  FROM `aiwriting-488923.schcom.source_panel`
+) AS 'Duplicate source IDs in source_panel';
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM `aiwriting-488923.schcom.paper_metrics`
+  WHERE n_valid_field_refs > 0
+    AND (field_entropy IS NULL OR field_entropy < -1e-10)
+) AS 'Invalid field entropy';
+
+-- ------------------------------------------------------------
+-- 1. Universe membership
+-- ------------------------------------------------------------
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.kci_validation_membership`
+CLUSTER BY work_id, universe
+AS
+
+WITH eligible AS (
+  SELECT
+    p.work_id,
+    p.pub_year,
+    p.subfield_id,
+    p.source_id,
+    p.is_cwts_core,
+    p.n_valid_field_refs,
+    p.field_entropy,
+    COALESCE(sp.in_panel_26, FALSE) AS in_fixed26
+
+  FROM `aiwriting-488923.schcom.paper_metrics` p
+
+  LEFT JOIN `aiwriting-488923.schcom.source_panel` sp
+    ON p.source_id = sp.source_id
+
+  WHERE p.pub_year BETWEEN 2000 AND 2025
+    AND p.n_valid_field_refs > 0
+    AND p.field_entropy IS NOT NULL
+)
+
+SELECT
+  universe,
+  work_id,
+  pub_year,
+  subfield_id,
+  source_id,
+  n_valid_field_refs AS n_refs,
+  field_entropy
+
+FROM eligible,
+UNNEST(
+  ARRAY_CONCAT(
+    ['All'],
+    IF(is_cwts_core, ['CWTS_Core'], []),
+    IF(is_cwts_core AND in_fixed26,
+       ['CWTS_Core_Fixed26'], [])
+  )
+) AS universe;
+
+-- ------------------------------------------------------------
+-- 2. Collective field counts
+-- ------------------------------------------------------------
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.kci_validation_field_counts`
+CLUSTER BY universe, subfield_id
+AS
+
+SELECT
+  m.universe,
+  m.pub_year,
+  m.subfield_id,
+  f.cited_field_id,
+
+  SUM(f.n_refs) AS field_refs
+
+FROM
+`aiwriting-488923.schcom.kci_validation_membership` m
+
+JOIN
+`aiwriting-488923.schcom.paper_cited_field_counts` f
+USING (work_id)
+
+GROUP BY
+  m.universe,
+  m.pub_year,
+  m.subfield_id,
+  f.cited_field_id;
+
+-- ------------------------------------------------------------
+-- 3. Paper reference-length distribution
+-- ------------------------------------------------------------
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.kci_validation_lengths`
+CLUSTER BY universe, subfield_id
+AS
+
+SELECT
+  universe,
+  pub_year,
+  subfield_id,
+  n_refs,
+
+  COUNT(*) AS n_papers,
+
+  SUM(
+    CAST(n_refs AS FLOAT64) * field_entropy
+  ) AS weighted_entropy_sum
+
+FROM
+`aiwriting-488923.schcom.kci_validation_membership`
+
+GROUP BY
+  universe,
+  pub_year,
+  subfield_id,
+  n_refs;
+
+-- ------------------------------------------------------------
+-- 4. Independently reconstruct observed KCI
+-- ------------------------------------------------------------
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.kci_validation_observed`
+CLUSTER BY universe, subfield_id
+AS
+
+WITH fields AS (
+  SELECT
+    universe,
+    pub_year,
+    subfield_id,
+
+    SUM(field_refs) AS total_refs,
+    COUNT(*) AS n_fields,
+
+    -SUM(
+      CAST(field_refs AS FLOAT64)
+      * LN(CAST(field_refs AS FLOAT64))
+    ) AS sum_nlogn
+
+  FROM
+  `aiwriting-488923.schcom.kci_validation_field_counts`
+
+  GROUP BY 1,2,3
+),
+
+lengths AS (
+  SELECT
+    universe,
+    pub_year,
+    subfield_id,
+
+    SUM(n_papers) AS n_papers,
+
+    SUM(n_papers * n_refs) AS total_refs_lengths,
+
+    SUM(weighted_entropy_sum)
+      AS weighted_entropy_sum,
+
+    MIN(n_refs) AS min_refs_per_paper,
+    MAX(n_refs) AS max_refs_per_paper
+
+  FROM
+  `aiwriting-488923.schcom.kci_validation_lengths`
+
+  GROUP BY 1,2,3
+)
+
+SELECT
+  f.universe,
+  f.pub_year,
+  f.subfield_id,
+
+  l.n_papers,
+  f.total_refs,
+  f.n_fields,
+
+  l.min_refs_per_paper,
+  l.max_refs_per_paper,
+
+  LN(CAST(f.total_refs AS FLOAT64))
+    + SAFE_DIVIDE(
+        f.sum_nlogn,
+        CAST(f.total_refs AS FLOAT64)
+      ) AS collective_entropy,
+
+  SAFE_DIVIDE(
+    l.weighted_entropy_sum,
+    CAST(l.total_refs_lengths AS FLOAT64)
+  ) AS observed_within_entropy,
+
+  LN(CAST(f.total_refs AS FLOAT64))
+    + SAFE_DIVIDE(
+        f.sum_nlogn,
+        CAST(f.total_refs AS FLOAT64)
+      )
+    - SAFE_DIVIDE(
+        l.weighted_entropy_sum,
+        CAST(l.total_refs_lengths AS FLOAT64)
+      ) AS observed_kci,
+
+  l.total_refs_lengths,
+
+  f.total_refs = l.total_refs_lengths
+    AS margins_consistent
+
+FROM fields f
+JOIN lengths l
+USING (universe, pub_year, subfield_id);
+
+-- ------------------------------------------------------------
+-- 5. Mandatory accounting
+-- ------------------------------------------------------------
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM `aiwriting-488923.schcom.kci_validation_observed`
+  WHERE NOT margins_consistent
+) AS 'Field and paper-length reference margins differ';
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM `aiwriting-488923.schcom.kci_validation_observed`
+  WHERE observed_kci < -1e-8
+     OR observed_kci > collective_entropy + 1e-8
+) AS 'Observed KCI outside mathematical bounds';
+
+-- Check All/Core reconstruction against prior calculations.
+
+SELECT
+  v.universe,
+
+  COUNT(*) AS matched_cells,
+
+  MAX(ABS(
+    v.observed_kci - s.knowledge_compartmentalization
+  )) AS maximum_difference
+
+FROM
+`aiwriting-488923.schcom.kci_validation_observed` v
+
+JOIN
+`aiwriting-488923.schcom.subfield_year_metrics` s
+USING (universe, pub_year, subfield_id)
+
+WHERE v.universe IN ('All', 'CWTS_Core')
+
+GROUP BY v.universe;
+
+-- Coverage of the three universes.
+
+SELECT
+  universe,
+  COUNT(*) AS cells,
+  MIN(pub_year) AS first_year,
+  MAX(pub_year) AS last_year,
+  SUM(n_papers) AS paper_cell_counts,
+  COUNTIF(n_papers >= 25) AS eligible_cells_n25,
+  COUNTIF(n_papers >= 100) AS eligible_cells_n100
+FROM
+`aiwriting-488923.schcom.kci_validation_observed`
+GROUP BY universe
+ORDER BY universe;
+
+
