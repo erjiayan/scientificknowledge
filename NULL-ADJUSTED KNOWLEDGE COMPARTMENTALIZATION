@@ -1,0 +1,736 @@
+
+-- ============================================================
+-- SCHCOM | NULL-ADJUSTED KNOWLEDGE COMPARTMENTALIZATION
+--
+-- Nature Human Behaviour study
+-- Period: 2000-2025
+-- Snapshot: September 23, 2026
+--
+-- Parallel universes:
+--   All
+--   CWTS_Core
+--
+-- INPUT:
+--   schcom.paper_metrics
+--   schcom.paper_cited_field_counts
+--   schcom.subfield_year_metrics
+--
+-- OUTPUT:
+--   1. schcom.kci_field_distribution
+--   2. schcom.kci_paper_lengths
+--   3. schcom.kci_null_adjusted
+--   4. schcom.kci_annual_summary
+--
+-- No reference-edge scan.
+--
+-- Null approximation:
+--   E[H_i] approximately
+--       H(q) - (K-1)/(2*n_i)
+--
+-- Special handling:
+--   n_i = 1 -> E[H_i] = 0 exactly.
+
+-- ============================================================
+
+
+-- ============================================================
+-- MODULE 1
+-- COLLECTIVE CITED-FIELD DISTRIBUTIONS
+--
+-- One row:
+--   universe x year x subfield x cited field
+--
+-- Aggregate Core and Non-Core separately first,
+-- then construct All from their combined counts.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.kci_field_distribution`
+
+CLUSTER BY universe, subfield_id
+
+AS
+
+WITH grouped AS (
+
+    SELECT
+
+        IF(
+            p.is_cwts_core,
+            'CWTS_Core',
+            'Non_Core'
+        ) AS source_group,
+
+        p.pub_year,
+        p.subfield_id,
+
+        f.cited_field_id,
+
+        SUM(f.n_refs) AS n_refs
+
+    FROM
+    `aiwriting-488923.schcom.paper_metrics` p
+
+    JOIN
+    `aiwriting-488923.schcom.paper_cited_field_counts` f
+
+    USING (work_id)
+
+    WHERE p.pub_year BETWEEN 2000 AND 2025
+      AND p.n_valid_field_refs > 0
+
+    GROUP BY
+        source_group,
+        p.pub_year,
+        p.subfield_id,
+        f.cited_field_id
+
+),
+
+universes AS (
+
+    SELECT
+
+        'All' AS universe,
+
+        pub_year,
+        subfield_id,
+        cited_field_id,
+
+        SUM(n_refs) AS n_refs
+
+    FROM grouped
+
+    GROUP BY
+        pub_year,
+        subfield_id,
+        cited_field_id
+
+    UNION ALL
+
+    SELECT
+
+        'CWTS_Core' AS universe,
+
+        pub_year,
+        subfield_id,
+        cited_field_id,
+
+        n_refs
+
+    FROM grouped
+
+    WHERE source_group = 'CWTS_Core'
+
+),
+
+totals AS (
+
+    SELECT
+
+        *,
+
+        SUM(n_refs) OVER (
+            PARTITION BY
+                universe,
+                pub_year,
+                subfield_id
+        ) AS total_refs
+
+    FROM universes
+
+)
+
+SELECT
+
+    universe,
+    pub_year,
+    subfield_id,
+    cited_field_id,
+
+    n_refs,
+    total_refs,
+
+    SAFE_DIVIDE(
+        n_refs,
+        total_refs
+    ) AS p_field
+
+FROM totals;
+
+
+-- ============================================================
+-- MODULE 2
+-- NULL-MODEL COLLECTIVE PARAMETERS
+--
+-- One row:
+--   universe x year x subfield
+-- ============================================================
+
+CREATE TEMP TABLE collective_params AS
+
+SELECT
+
+    universe,
+    pub_year,
+    subfield_id,
+
+    MAX(total_refs) AS total_refs,
+
+    COUNT(*) AS n_cited_fields,
+
+    -SUM(
+        p_field * LN(p_field)
+    ) AS collective_entropy,
+
+    SUM(
+        POW(p_field, 2)
+    ) AS collective_hhi
+
+FROM
+`aiwriting-488923.schcom.kci_field_distribution`
+
+GROUP BY
+    universe,
+    pub_year,
+    subfield_id;
+
+
+-- ============================================================
+-- MODULE 3
+-- PAPER REFERENCE-LENGTH DISTRIBUTION
+--
+-- One row:
+--   universe x year x subfield x reference count
+--
+-- Grouping by reference-list length reduces the
+-- number of null expectation calculations.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.kci_paper_lengths`
+
+CLUSTER BY universe, subfield_id
+
+AS
+
+WITH grouped AS (
+
+    SELECT
+
+        IF(
+            is_cwts_core,
+            'CWTS_Core',
+            'Non_Core'
+        ) AS source_group,
+
+        pub_year,
+        subfield_id,
+
+        n_valid_field_refs AS n_refs,
+
+        COUNT(*) AS n_papers,
+
+        SUM(
+            n_valid_field_refs * field_entropy
+        ) AS weighted_entropy_sum
+
+    FROM
+    `aiwriting-488923.schcom.paper_metrics`
+
+    WHERE pub_year BETWEEN 2000 AND 2025
+      AND n_valid_field_refs > 0
+      AND field_entropy IS NOT NULL
+
+    GROUP BY
+        source_group,
+        pub_year,
+        subfield_id,
+        n_refs
+
+),
+
+universes AS (
+
+    SELECT
+
+        'All' AS universe,
+
+        pub_year,
+        subfield_id,
+        n_refs,
+
+        SUM(n_papers) AS n_papers,
+
+        SUM(weighted_entropy_sum)
+            AS weighted_entropy_sum
+
+    FROM grouped
+
+    GROUP BY
+        pub_year,
+        subfield_id,
+        n_refs
+
+    UNION ALL
+
+    SELECT
+
+        'CWTS_Core' AS universe,
+
+        pub_year,
+        subfield_id,
+        n_refs,
+
+        n_papers,
+        weighted_entropy_sum
+
+    FROM grouped
+
+    WHERE source_group = 'CWTS_Core'
+
+)
+
+SELECT *
+FROM universes;
+
+
+-- ============================================================
+-- MODULE 4
+-- EXPECTED WITHIN-PAPER ENTROPY UNDER NULL
+--
+-- Miller-Madow first-order approximation:
+--
+-- E[H_i] = H_collective - (K-1)/(2*n_i)
+--
+-- K = number of nonzero cited fields in the
+-- collective distribution.
+--
+-- This approximation is most appropriate when
+-- n_i is sufficiently large relative to K.
+--
+-- We impose:
+--   E[H_i] >= 0
+--   E[H_i] <= H_collective
+--
+-- For n_i = 1:
+--   E[H_i] = 0 exactly.
+-- ============================================================
+
+CREATE TEMP TABLE null_lengths AS
+
+SELECT
+
+    l.universe,
+    l.pub_year,
+    l.subfield_id,
+
+    l.n_refs,
+    l.n_papers,
+
+    l.weighted_entropy_sum,
+
+    c.total_refs,
+    c.n_cited_fields,
+    c.collective_entropy,
+    c.collective_hhi,
+
+    CASE
+
+        WHEN l.n_refs = 1 THEN 0.0
+
+        WHEN c.n_cited_fields <= 1 THEN 0.0
+
+        ELSE GREATEST(
+            0.0,
+
+            LEAST(
+                c.collective_entropy,
+
+                c.collective_entropy
+                -
+                SAFE_DIVIDE(
+                    c.n_cited_fields - 1,
+                    2.0 * l.n_refs
+                )
+            )
+        )
+
+    END AS expected_paper_entropy
+
+FROM
+`aiwriting-488923.schcom.kci_paper_lengths` l
+
+JOIN collective_params c
+
+USING (
+    universe,
+    pub_year,
+    subfield_id
+);
+
+
+-- ============================================================
+-- MODULE 5
+-- AGGREGATE OBSERVED AND EXPECTED ENTROPY
+--
+-- Reference-weighted aggregation preserves
+-- the mutual-information decomposition.
+-- ============================================================
+
+CREATE TEMP TABLE null_aggregated AS
+
+SELECT
+
+    universe,
+    pub_year,
+    subfield_id,
+
+    SUM(n_papers) AS n_papers,
+
+    SUM(
+        n_papers * n_refs
+    ) AS total_refs,
+
+    SUM(weighted_entropy_sum)
+        AS observed_weighted_entropy_sum,
+
+    SUM(
+        n_papers
+        * n_refs
+        * expected_paper_entropy
+    ) AS expected_weighted_entropy_sum,
+
+    ANY_VALUE(collective_entropy)
+        AS collective_entropy,
+
+    ANY_VALUE(collective_hhi)
+        AS collective_hhi,
+
+    ANY_VALUE(n_cited_fields)
+        AS n_cited_fields
+
+FROM null_lengths
+
+GROUP BY
+    universe,
+    pub_year,
+    subfield_id;
+
+
+-- ============================================================
+-- MODULE 6
+-- NULL-ADJUSTED KCI
+--
+-- Observed KCI:
+--   H_collective - H_within_observed
+--
+-- Expected KCI:
+--   H_collective - H_within_null
+--
+-- Excess KCI:
+--   KCI_observed - KCI_expected
+--
+-- Excess KCI can be negative.
+-- Do not truncate it to zero.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.kci_null_adjusted`
+
+PARTITION BY RANGE_BUCKET(
+    pub_year,
+    GENERATE_ARRAY(2000, 2027, 1)
+)
+
+CLUSTER BY universe, subfield_id
+
+AS
+
+WITH calculated AS (
+
+    SELECT
+
+        universe,
+        pub_year,
+        subfield_id,
+
+        n_papers,
+        total_refs,
+        n_cited_fields,
+
+        collective_entropy,
+        collective_hhi,
+
+        SAFE_DIVIDE(
+            observed_weighted_entropy_sum,
+            total_refs
+        ) AS observed_within_entropy,
+
+        SAFE_DIVIDE(
+            expected_weighted_entropy_sum,
+            total_refs
+        ) AS expected_within_entropy
+
+    FROM null_aggregated
+
+)
+
+SELECT
+
+    *,
+
+    collective_entropy
+      - observed_within_entropy
+        AS observed_kci,
+
+    collective_entropy
+      - expected_within_entropy
+        AS expected_random_kci,
+
+    expected_within_entropy
+      - observed_within_entropy
+        AS excess_kci,
+
+    SAFE_DIVIDE(
+        expected_within_entropy
+          - observed_within_entropy,
+        LN(26)
+    ) AS excess_kci_normalized,
+
+    SAFE_DIVIDE(
+        expected_within_entropy
+          - observed_within_entropy,
+        NULLIF(expected_within_entropy, 0)
+    ) AS relative_excess_compartmentalization,
+
+    n_papers >= 25 AS eligible_n25,
+
+    n_papers >= 100 AS eligible_n100
+
+FROM calculated;
+
+
+-- ============================================================
+-- MODULE 7
+-- ANNUAL ALL / CWTS CORE SUMMARY
+--
+-- Equal-subfield aggregation.
+--
+-- Retain components for interpretation.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.kci_annual_summary`
+
+AS
+
+SELECT
+
+    universe,
+    pub_year,
+
+    COUNTIF(eligible_n25)
+        AS n_eligible_subfields,
+
+    AVG(
+        IF(
+            eligible_n25,
+            collective_entropy,
+            NULL
+        )
+    ) AS collective_entropy,
+
+    AVG(
+        IF(
+            eligible_n25,
+            observed_within_entropy,
+            NULL
+        )
+    ) AS observed_within_entropy,
+
+    AVG(
+        IF(
+            eligible_n25,
+            expected_within_entropy,
+            NULL
+        )
+    ) AS expected_within_entropy,
+
+    AVG(
+        IF(
+            eligible_n25,
+            observed_kci,
+            NULL
+        )
+    ) AS observed_kci,
+
+    AVG(
+        IF(
+            eligible_n25,
+            expected_random_kci,
+            NULL
+        )
+    ) AS expected_random_kci,
+
+    AVG(
+        IF(
+            eligible_n25,
+            excess_kci,
+            NULL
+        )
+    ) AS excess_kci,
+
+    AVG(
+        IF(
+            eligible_n25,
+            excess_kci_normalized,
+            NULL
+        )
+    ) AS excess_kci_normalized,
+
+    SUM(
+        IF(
+            eligible_n25,
+            n_papers,
+            0
+        )
+    ) AS n_papers,
+
+    SUM(
+        IF(
+            eligible_n25,
+            total_refs,
+            0
+        )
+    ) AS n_references
+
+FROM
+`aiwriting-488923.schcom.kci_null_adjusted`
+
+GROUP BY
+    universe,
+    pub_year;
+
+
+-- ============================================================
+-- VALIDATION 1
+-- OBSERVED KCI MUST MATCH PREVIOUS TABLE
+--
+-- Both calculations use the same reference population.
+-- ============================================================
+
+SELECT
+
+    k.universe,
+
+    COUNT(*) AS cells_compared,
+
+    MAX(
+        ABS(
+            k.observed_kci
+            - s.knowledge_compartmentalization
+        )
+    ) AS maximum_absolute_difference,
+
+    AVG(
+        ABS(
+            k.observed_kci
+            - s.knowledge_compartmentalization
+        )
+    ) AS mean_absolute_difference
+
+FROM
+`aiwriting-488923.schcom.kci_null_adjusted` k
+
+JOIN
+`aiwriting-488923.schcom.subfield_year_metrics` s
+
+USING (
+    universe,
+    pub_year,
+    subfield_id
+)
+
+GROUP BY k.universe;
+
+
+-- ============================================================
+-- VALIDATION 2
+-- NULL-ADJUSTMENT ACCOUNTING
+-- ============================================================
+
+ASSERT (
+
+    SELECT COUNT(*) = 0
+
+    FROM
+    `aiwriting-488923.schcom.kci_null_adjusted`
+
+    WHERE
+        observed_kci < -0.000001
+
+        OR expected_random_kci < -0.000001
+
+        OR expected_within_entropy
+             > collective_entropy + 0.000001
+
+        OR observed_within_entropy
+             > collective_entropy + 0.000001
+
+) AS 'KCI accounting validation failed';
+
+
+-- ============================================================
+-- VALIDATION 3
+-- FINAL ANNUAL RESULTS
+-- ============================================================
+
+SELECT
+
+    universe,
+    pub_year,
+
+    n_eligible_subfields,
+
+    ROUND(
+        collective_entropy,
+        5
+    ) AS collective_entropy,
+
+    ROUND(
+        observed_within_entropy,
+        5
+    ) AS observed_within_entropy,
+
+    ROUND(
+        expected_within_entropy,
+        5
+    ) AS expected_within_entropy,
+
+    ROUND(
+        observed_kci,
+        5
+    ) AS observed_kci,
+
+    ROUND(
+        expected_random_kci,
+        5
+    ) AS expected_random_kci,
+
+    ROUND(
+        excess_kci,
+        5
+    ) AS excess_kci,
+
+    ROUND(
+        excess_kci_normalized,
+        5
+    ) AS excess_kci_normalized
+
+FROM
+`aiwriting-488923.schcom.kci_annual_summary`
+
+ORDER BY
+    universe,
+    pub_year;
