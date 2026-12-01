@@ -1,0 +1,1673 @@
+-- ============================================================
+-- SCHCOM | COMPLETE DATABASE FOUNDATION
+--
+-- Nature Human Behaviour study
+-- Study period: 2000-2025 (26 years)
+-- OpenAlex snapshot: 2026-09-23
+--
+-- INPUTS:
+--   subugoe-collaborative.openalex_walden.works
+--   subugoe-collaborative.openalex_walden.sources
+--
+-- OUTPUT DATASET:
+--   aiwriting-488923.schcom
+--
+-- OUTPUT TABLES:
+--   1. sources
+--   2. papers_base
+--   3. source_year
+--   4. source_panel
+--   5. sample_coverage_year
+--
+-- ANALYTICAL POPULATION:
+--   English-language journal articles and reviews
+--   Publication years 2000-2025
+--   All journals retained
+--   CWTS Core and DOAJ flags retained
+--
+-- NOTE:
+--   Reference-based analyses subsequently require
+--   has_linked_references = TRUE.
+--
+--   The source flags describe membership recorded
+--   in the September 2026 snapshot, not necessarily
+--   historical membership in each publication year.
+-- ============================================================
+
+
+-- ============================================================
+-- MODULE 0
+-- CREATE DATASET
+-- ============================================================
+
+CREATE SCHEMA IF NOT EXISTS
+`aiwriting-488923.schcom`
+OPTIONS (
+  location = 'US',
+  description = 'Scholarly communication system, 2000-2025'
+);
+
+
+-- ============================================================
+-- MODULE 1
+-- JOURNAL SOURCE LOOKUP
+--
+-- One row per source_id.
+-- No lifecycle or journal-volume classification.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sources`
+
+CLUSTER BY source_id
+
+OPTIONS (
+  description = 'Journal metadata and CWTS Core, DOAJ and fully-OA flags'
+)
+
+AS
+
+SELECT
+
+  id AS source_id,
+  display_name AS source_name,
+
+  issn_l,
+  issn,
+
+  LOWER(TRIM(type)) AS source_type,
+
+  host_organization AS publisher_id,
+  host_organization_name AS publisher_name,
+
+  country_code AS source_country,
+
+  is_core AS is_cwts_core_raw,
+  is_in_doaj AS is_in_doaj_raw,
+  is_oa AS is_fully_oa_raw,
+
+  COALESCE(is_core, FALSE) AS is_cwts_core,
+  COALESCE(is_in_doaj, FALSE) AS is_in_doaj,
+  COALESCE(is_oa, FALSE) AS is_fully_oa,
+
+  oa_flip_year,
+
+  DATE '2026-09-06' AS snapshot_date
+
+FROM
+`subugoe-collaborative.openalex_walden.sources`
+
+WHERE id IS NOT NULL
+  AND LOWER(TRIM(type)) = 'journal'
+
+QUALIFY ROW_NUMBER() OVER (
+  PARTITION BY id
+  ORDER BY
+    SAFE_CAST(updated_date AS TIMESTAMP) DESC NULLS LAST,
+    display_name DESC
+) = 1;
+
+
+ASSERT (
+  SELECT COUNT(*) = COUNT(DISTINCT source_id)
+  FROM `aiwriting-488923.schcom.sources`
+) AS 'Duplicate source IDs in source lookup';
+
+
+-- ============================================================
+-- MODULE 2
+-- FOCAL PAPER BASE
+--
+-- One row per work_id.
+--
+-- Includes:
+--   2000-2025
+--   English language
+--   Journal article or review
+--   Valid publication date
+--   Primary field and subfield
+--
+-- Papers with zero linked references remain here.
+--
+-- IMPORTANT:
+--   Cited works will NOT be restricted to articles,
+--   reviews, English language or journal sources.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.papers_base`
+
+PARTITION BY RANGE_BUCKET(
+  pub_year,
+  GENERATE_ARRAY(2000, 2027, 1)
+)
+
+CLUSTER BY subfield_id, source_id
+
+OPTIONS (
+  description = 'English-language journal articles and reviews, 2000-2025'
+)
+
+AS
+
+WITH focal AS (
+
+  SELECT
+
+    -- --------------------------------------------------------
+    -- Identity
+    -- --------------------------------------------------------
+
+    w.id AS work_id,
+
+    w.doi,
+
+    w.publication_year AS pub_year,
+
+    SAFE.PARSE_DATE(
+      '%Y-%m-%d',
+      w.publication_date
+    ) AS pub_date,
+
+    LOWER(TRIM(w.type)) AS doc_type,
+
+    LOWER(TRIM(w.language)) AS language,
+
+    -- --------------------------------------------------------
+    -- Journal identity
+    -- --------------------------------------------------------
+
+    w.primary_location.source.id AS source_id,
+
+    -- --------------------------------------------------------
+    -- Disciplinary classification
+    -- --------------------------------------------------------
+
+    w.primary_topic.domain.id AS domain_id,
+    w.primary_topic.domain.display_name AS domain_name,
+
+    w.primary_topic.field.id AS field_id,
+    w.primary_topic.field.display_name AS field_name,
+
+    w.primary_topic.subfield.id AS subfield_id,
+    w.primary_topic.subfield.display_name AS subfield_name,
+
+    w.primary_topic.id AS topic_id,
+    w.primary_topic.score AS topic_score,
+
+    -- --------------------------------------------------------
+    -- Social organization
+    -- --------------------------------------------------------
+
+    w.authors_count,
+
+    w.authorships_truncated,
+
+    w.institutions_distinct_count,
+
+    w.countries_distinct_count,
+
+    ARRAY_LENGTH(
+      IFNULL(w.authorships, [])
+    ) AS observed_authorships_count,
+
+    (
+      SELECT COUNTIF(
+        ARRAY_LENGTH(IFNULL(a.countries, [])) > 0
+      )
+      FROM UNNEST(IFNULL(w.authorships, [])) AS a
+    ) AS authorships_with_country,
+
+    ARRAY(
+      SELECT DISTINCT country
+      FROM UNNEST(IFNULL(w.authorships, [])) AS a,
+           UNNEST(IFNULL(a.countries, [])) AS country
+      WHERE country IS NOT NULL
+        AND TRIM(country) != ''
+      ORDER BY country
+    ) AS country_codes,
+
+    -- --------------------------------------------------------
+    -- Reference information
+    -- --------------------------------------------------------
+
+    w.referenced_works_count AS reference_count_openalex,
+
+    ARRAY(
+      SELECT DISTINCT ref
+      FROM UNNEST(
+        IFNULL(w.referenced_works, [])
+      ) AS ref
+      WHERE ref IS NOT NULL
+        AND TRIM(ref) != ''
+      ORDER BY ref
+    ) AS referenced_works_dedup,
+
+    -- --------------------------------------------------------
+    -- Other useful metadata
+    -- --------------------------------------------------------
+
+    w.has_abstract,
+
+    w.open_access.is_oa AS paper_is_oa,
+
+    w.created_date AS openalex_created_date,
+
+    w.updated_date AS openalex_updated_date
+
+  FROM
+  `subugoe-collaborative.openalex_walden.works` AS w
+
+  WHERE
+    w.id IS NOT NULL
+
+    AND w.publication_year BETWEEN 2000 AND 2025
+
+    AND SAFE.PARSE_DATE(
+      '%Y-%m-%d',
+      w.publication_date
+    ) IS NOT NULL
+
+    AND EXTRACT(
+      YEAR FROM SAFE.PARSE_DATE(
+        '%Y-%m-%d',
+        w.publication_date
+      )
+    ) = w.publication_year
+
+    AND w.is_xpac IS FALSE
+    AND w.is_paratext IS FALSE
+    AND w.is_retracted IS FALSE
+
+    AND LOWER(TRIM(w.type))
+      IN ('article', 'review')
+
+    AND LOWER(TRIM(w.language)) = 'en'
+
+    AND LOWER(TRIM(
+      w.primary_location.source.type
+    )) = 'journal'
+
+    AND w.primary_location.source.id IS NOT NULL
+
+    AND w.primary_topic.field.id IS NOT NULL
+    AND w.primary_topic.subfield.id IS NOT NULL
+
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY w.id
+    ORDER BY
+      w.updated_date DESC NULLS LAST,
+      w.publication_date DESC NULLS LAST,
+      w.id
+  ) = 1
+
+)
+
+SELECT
+
+  -- ----------------------------------------------------------
+  -- Preserve all focal variables
+  -- ----------------------------------------------------------
+
+  f.*,
+
+  -- ----------------------------------------------------------
+  -- Source classification
+  -- ----------------------------------------------------------
+
+  s.source_id IS NOT NULL AS source_lookup_matched,
+
+  s.is_cwts_core_raw,
+  s.is_in_doaj_raw,
+  s.is_fully_oa_raw,
+
+  COALESCE(s.is_cwts_core, FALSE) AS is_cwts_core,
+
+  COALESCE(s.is_in_doaj, FALSE) AS is_in_doaj,
+
+  COALESCE(s.is_fully_oa, FALSE) AS is_fully_oa,
+
+  s.issn_l,
+
+  -- ----------------------------------------------------------
+  -- Reference eligibility
+  -- ----------------------------------------------------------
+
+  ARRAY_LENGTH(
+    f.referenced_works_dedup
+  ) AS n_linked_references,
+
+  ARRAY_LENGTH(
+    f.referenced_works_dedup
+  ) > 0 AS has_linked_references,
+
+  -- ----------------------------------------------------------
+  -- Authorship indicators
+  -- ----------------------------------------------------------
+
+  CASE
+    WHEN f.authors_count IS NULL
+      OR f.authors_count <= 0 THEN NULL
+    WHEN f.authors_count = 1 THEN 1
+    ELSE 0
+  END AS is_single_author,
+
+  CASE
+    WHEN f.authors_count IS NULL
+      OR f.authors_count <= 0 THEN NULL
+    WHEN f.authors_count <= 3 THEN 1
+    ELSE 0
+  END AS is_small_team,
+
+  CASE
+    WHEN f.authors_count IS NULL
+      OR f.authors_count <= 0 THEN NULL
+    WHEN f.authors_count = 1 THEN '1'
+    WHEN f.authors_count = 2 THEN '2'
+    WHEN f.authors_count = 3 THEN '3'
+    WHEN f.authors_count BETWEEN 4 AND 5 THEN '4-5'
+    WHEN f.authors_count BETWEEN 6 AND 10 THEN '6-10'
+    WHEN f.authors_count BETWEEN 11 AND 20 THEN '11-20'
+    WHEN f.authors_count BETWEEN 21 AND 100 THEN '21-100'
+    ELSE '101+'
+  END AS authors_bin,
+
+  -- ----------------------------------------------------------
+  -- Country configuration
+  -- ----------------------------------------------------------
+
+  CASE
+    WHEN f.countries_distinct_count IS NULL
+      OR f.countries_distinct_count = 0 THEN NULL
+    WHEN f.countries_distinct_count = 1 THEN '1'
+    WHEN f.countries_distinct_count = 2 THEN '2'
+    ELSE '3+'
+  END AS countries_bin,
+
+  CASE
+    WHEN f.countries_distinct_count IS NULL
+      OR f.countries_distinct_count = 0 THEN NULL
+    WHEN f.countries_distinct_count >= 2 THEN 1
+    ELSE 0
+  END AS is_international,
+
+  SAFE_DIVIDE(
+    f.authorships_with_country,
+    NULLIF(f.observed_authorships_count, 0)
+  ) AS country_authorship_coverage,
+
+  -- ----------------------------------------------------------
+  -- Period and provenance
+  -- ----------------------------------------------------------
+
+  TRUE AS in_2000_2025,
+
+  f.pub_year >= 2010 AS in_2010_2025,
+
+  DATE '2026-09-06' AS snapshot_date
+
+FROM focal AS f
+
+LEFT JOIN
+`aiwriting-488923.schcom.sources` AS s
+
+USING (source_id);
+
+
+-- ============================================================
+-- MODULE 3
+-- SOURCE-YEAR-SUBFIELD TABLE
+--
+-- One row:
+--   source_id x pub_year x subfield_id
+--
+-- Supports:
+--   Source population comparisons
+--   Reference coverage diagnostics
+--   Fixed-journal sensitivity
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.source_year`
+
+PARTITION BY RANGE_BUCKET(
+  pub_year,
+  GENERATE_ARRAY(2000, 2027, 1)
+)
+
+CLUSTER BY source_id, subfield_id
+
+AS
+
+SELECT
+
+  source_id,
+  pub_year,
+  field_id,
+  subfield_id,
+
+  LOGICAL_OR(is_cwts_core) AS is_cwts_core,
+  LOGICAL_OR(is_in_doaj) AS is_in_doaj,
+  LOGICAL_OR(is_fully_oa) AS is_fully_oa,
+
+  COUNT(*) AS n_papers,
+
+  COUNTIF(has_linked_references)
+    AS n_papers_with_refs,
+
+  COUNTIF(NOT has_linked_references)
+    AS n_papers_without_refs,
+
+  SAFE_DIVIDE(
+    COUNTIF(has_linked_references),
+    COUNT(*)
+  ) AS share_with_refs,
+
+  AVG(n_linked_references)
+    AS mean_linked_refs_all,
+
+  AVG(
+    IF(
+      has_linked_references,
+      n_linked_references,
+      NULL
+    )
+  ) AS mean_linked_refs_positive,
+
+  COUNTIF(authors_count > 0)
+    AS n_valid_authors,
+
+  COUNTIF(countries_distinct_count > 0)
+    AS n_valid_country,
+
+  COUNTIF(authorships_truncated IS TRUE)
+    AS n_truncated_authorships
+
+FROM
+`aiwriting-488923.schcom.papers_base`
+
+GROUP BY
+  source_id,
+  pub_year,
+  field_id,
+  subfield_id;
+
+
+-- ============================================================
+-- MODULE 4
+-- JOURNAL PANEL ELIGIBILITY
+--
+-- Main period: 2000-2025 (26 years)
+--
+-- Early period: 2000-2004
+-- Late period: 2021-2025
+--
+-- Store multiple persistence definitions.
+-- No threshold imposed on the primary population.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.source_panel`
+
+CLUSTER BY source_id
+
+AS
+
+WITH journal_year AS (
+
+  SELECT
+
+    source_id,
+    pub_year,
+
+    SUM(n_papers) AS n_papers,
+
+    SUM(n_papers_with_refs) AS n_ref_papers
+
+  FROM
+  `aiwriting-488923.schcom.source_year`
+
+  GROUP BY
+    source_id,
+    pub_year
+
+),
+
+journal_summary AS (
+
+  SELECT
+
+    source_id,
+
+    COUNTIF(n_papers > 0)
+      AS observed_years_2000_2025,
+
+    COUNTIF(n_ref_papers > 0)
+      AS active_ref_years_2000_2025,
+
+    COUNTIF(
+      pub_year BETWEEN 2000 AND 2004
+      AND n_ref_papers > 0
+    ) AS early_active_years,
+
+    COUNTIF(
+      pub_year BETWEEN 2021 AND 2025
+      AND n_ref_papers > 0
+    ) AS late_active_years,
+
+    SUM(n_papers)
+      AS papers_2000_2025,
+
+    SUM(n_ref_papers)
+      AS ref_papers_2000_2025,
+
+    SUM(
+      IF(
+        pub_year BETWEEN 2000 AND 2004,
+        n_ref_papers,
+        0
+      )
+    ) AS early_ref_papers,
+
+    SUM(
+      IF(
+        pub_year BETWEEN 2021 AND 2025,
+        n_ref_papers,
+        0
+      )
+    ) AS late_ref_papers
+
+  FROM journal_year
+
+  GROUP BY source_id
+
+)
+
+SELECT
+
+  j.*,
+
+  s.is_cwts_core,
+  s.is_in_doaj,
+  s.is_fully_oa,
+
+  -- Minimum 20 of 26 reference-active years
+
+  (
+    active_ref_years_2000_2025 >= 20
+    AND early_active_years >= 1
+    AND late_active_years >= 1
+  ) AS in_panel_20,
+
+  -- Minimum 23 of 26 reference-active years
+
+  (
+    active_ref_years_2000_2025 >= 23
+    AND early_active_years >= 1
+    AND late_active_years >= 1
+  ) AS in_panel_23,
+
+  -- Present in every year
+
+  (
+    active_ref_years_2000_2025 = 26
+  ) AS in_panel_26
+
+FROM journal_summary AS j
+
+LEFT JOIN
+`aiwriting-488923.schcom.sources` AS s
+
+USING (source_id);
+
+
+-- ============================================================
+-- MODULE 5
+-- ANNUAL POPULATION AND COVERAGE DIAGNOSTICS
+--
+-- One row:
+--   universe x pub_year
+--
+-- Universes:
+--   All
+--   CWTS_Core
+--
+-- Both use identical focal-paper definitions.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sample_coverage_year`
+
+AS
+
+WITH universes AS (
+
+  SELECT
+
+    'All' AS universe,
+    pub_year,
+    source_id,
+    field_id,
+    subfield_id,
+    has_linked_references,
+    n_linked_references,
+    authors_count,
+    countries_distinct_count,
+    authorships_truncated,
+    is_in_doaj,
+    is_fully_oa,
+    source_lookup_matched
+
+  FROM
+  `aiwriting-488923.schcom.papers_base`
+
+  UNION ALL
+
+  SELECT
+
+    'CWTS_Core' AS universe,
+    pub_year,
+    source_id,
+    field_id,
+    subfield_id,
+    has_linked_references,
+    n_linked_references,
+    authors_count,
+    countries_distinct_count,
+    authorships_truncated,
+    is_in_doaj,
+    is_fully_oa,
+    source_lookup_matched
+
+  FROM
+  `aiwriting-488923.schcom.papers_base`
+
+  WHERE is_cwts_core
+
+),
+
+annual AS (
+
+  SELECT
+
+    universe,
+    pub_year,
+
+    COUNT(*) AS n_papers,
+
+    COUNT(DISTINCT source_id)
+      AS n_journals,
+
+    COUNT(DISTINCT field_id)
+      AS n_fields,
+
+    COUNT(DISTINCT subfield_id)
+      AS n_subfields,
+
+    COUNTIF(has_linked_references)
+      AS n_papers_with_refs,
+
+    COUNTIF(NOT has_linked_references)
+      AS n_papers_without_refs,
+
+    SAFE_DIVIDE(
+      COUNTIF(has_linked_references),
+      COUNT(*)
+    ) AS share_with_refs,
+
+    AVG(
+      IF(
+        has_linked_references,
+        n_linked_references,
+        NULL
+      )
+    ) AS mean_refs_positive,
+
+    APPROX_QUANTILES(
+      IF(
+        has_linked_references,
+        n_linked_references,
+        NULL
+      ),
+      100 IGNORE NULLS
+    )[OFFSET(50)] AS median_refs_positive,
+
+    COUNTIF(authors_count > 0)
+      AS n_valid_authors,
+
+    COUNTIF(countries_distinct_count > 0)
+      AS n_valid_country,
+
+    COUNTIF(authorships_truncated IS TRUE)
+      AS n_truncated_authorships,
+
+    COUNTIF(is_in_doaj)
+      AS n_doaj_papers,
+
+    COUNTIF(is_fully_oa)
+      AS n_fully_oa_papers,
+
+    COUNTIF(source_lookup_matched)
+      AS n_source_lookup_matched
+
+  FROM universes
+
+  GROUP BY
+    universe,
+    pub_year
+
+)
+
+SELECT
+
+  *,
+
+  SAFE_DIVIDE(
+    n_valid_country,
+    n_papers
+  ) AS country_metadata_coverage,
+
+  SAFE_DIVIDE(
+    n_valid_authors,
+    n_papers
+  ) AS author_metadata_coverage,
+
+  SAFE_DIVIDE(
+    n_truncated_authorships,
+    n_papers
+  ) AS authorship_truncation_share,
+
+  SAFE_DIVIDE(
+    n_source_lookup_matched,
+    n_papers
+  ) AS source_lookup_match_rate
+
+FROM annual;
+
+
+-- ============================================================
+-- VALIDATION 1
+-- UNIQUE PAPERS
+-- ============================================================
+
+ASSERT (
+  SELECT COUNT(*) = COUNT(DISTINCT work_id)
+  FROM `aiwriting-488923.schcom.papers_base`
+) AS 'ERROR: Duplicate work_id in papers_base';
+
+
+-- ============================================================
+-- VALIDATION 2
+-- CORRECT STUDY PERIOD
+-- ============================================================
+
+ASSERT (
+  SELECT
+    COUNTIF(pub_year < 2000 OR pub_year > 2025) = 0
+  FROM `aiwriting-488923.schcom.papers_base`
+) AS 'ERROR: Paper outside 2000-2025';
+
+
+-- ============================================================
+-- VALIDATION 3
+-- REFERENCE COUNT CONSISTENCY
+--
+-- Deduplicated linked references must not exceed
+-- the original reference-array count.
+-- ============================================================
+
+ASSERT (
+  SELECT
+    COUNTIF(
+      n_linked_references >
+      COALESCE(reference_count_openalex, 0)
+    ) = 0
+  FROM `aiwriting-488923.schcom.papers_base`
+) AS 'ERROR: Deduplicated references exceed raw count';
+
+
+-- ============================================================
+-- VALIDATION 4
+-- PAPER COUNTS BY DOCUMENT TYPE
+-- ============================================================
+
+SELECT
+
+  doc_type,
+
+  COUNT(*) AS n_papers,
+
+  COUNTIF(has_linked_references)
+    AS n_reference_eligible,
+
+  ROUND(
+    100 * SAFE_DIVIDE(
+      COUNTIF(has_linked_references),
+      COUNT(*)
+    ),
+    2
+  ) AS pct_reference_eligible
+
+FROM
+`aiwriting-488923.schcom.papers_base`
+
+GROUP BY doc_type
+
+ORDER BY doc_type;
+
+
+-- ============================================================
+-- VALIDATION 5
+-- ALL / CWTS CORE / DOAJ REPRESENTATION
+-- ============================================================
+
+SELECT
+
+  COUNT(*) AS total_papers,
+
+  COUNTIF(has_linked_references)
+    AS reference_eligible_papers,
+
+  COUNTIF(is_cwts_core)
+    AS core_papers,
+
+  COUNTIF(is_in_doaj)
+    AS doaj_papers,
+
+  COUNTIF(is_fully_oa)
+    AS fully_oa_papers,
+
+  COUNTIF(NOT source_lookup_matched)
+    AS unmatched_source_papers,
+
+  COUNT(DISTINCT source_id)
+    AS all_journals,
+
+  COUNT(DISTINCT IF(
+    is_cwts_core,
+    source_id,
+    NULL
+  )) AS core_journals,
+
+  COUNT(DISTINCT IF(
+    is_in_doaj,
+    source_id,
+    NULL
+  )) AS doaj_journals
+
+FROM
+`aiwriting-488923.schcom.papers_base`;
+
+
+-- ============================================================
+-- VALIDATION 6
+-- ANNUAL ALL VS CWTS CORE
+-- ============================================================
+
+SELECT
+
+  pub_year,
+
+  MAX(IF(
+    universe = 'All',
+    n_papers,
+    NULL
+  )) AS all_papers,
+
+  MAX(IF(
+    universe = 'CWTS_Core',
+    n_papers,
+    NULL
+  )) AS core_papers,
+
+  MAX(IF(
+    universe = 'All',
+    share_with_refs,
+    NULL
+  )) AS all_ref_coverage,
+
+  MAX(IF(
+    universe = 'CWTS_Core',
+    share_with_refs,
+    NULL
+  )) AS core_ref_coverage,
+
+  MAX(IF(
+    universe = 'All',
+    n_subfields,
+    NULL
+  )) AS all_subfields,
+
+  MAX(IF(
+    universe = 'CWTS_Core',
+    n_subfields,
+    NULL
+  )) AS core_subfields,
+
+  MAX(IF(
+    universe = 'All',
+    country_metadata_coverage,
+    NULL
+  )) AS all_country_coverage,
+
+  MAX(IF(
+    universe = 'CWTS_Core',
+    country_metadata_coverage,
+    NULL
+  )) AS core_country_coverage
+
+FROM
+`aiwriting-488923.schcom.sample_coverage_year`
+
+GROUP BY pub_year
+
+ORDER BY pub_year;
+
+
+-- ============================================================
+-- VALIDATION 7
+-- FIXED-PANEL RETENTION
+-- ============================================================
+
+SELECT
+
+  CASE
+    WHEN is_cwts_core THEN 'CWTS_Core'
+    ELSE 'Non_Core'
+  END AS source_group,
+
+  COUNT(*) AS journals,
+
+  COUNTIF(in_panel_20) AS panel20_journals,
+
+  COUNTIF(in_panel_23) AS panel23_journals,
+
+  COUNTIF(in_panel_26) AS panel26_journals,
+
+  SUM(ref_papers_2000_2025)
+    AS reference_eligible_papers,
+
+  SUM(IF(
+    in_panel_20,
+    ref_papers_2000_2025,
+    0
+  )) AS panel20_papers,
+
+  SUM(IF(
+    in_panel_23,
+    ref_papers_2000_2025,
+    0
+  )) AS panel23_papers,
+
+  SUM(IF(
+    in_panel_26,
+    ref_papers_2000_2025,
+    0
+  )) AS panel26_papers
+
+FROM
+`aiwriting-488923.schcom.source_panel`
+
+GROUP BY source_group
+
+ORDER BY source_group;
+
+
+-- ============================================================
+-- VALIDATION 8
+-- PERIOD COMPLETENESS
+-- ============================================================
+
+SELECT
+
+  universe,
+
+  MIN(pub_year) AS first_year,
+
+  MAX(pub_year) AS last_year,
+
+  COUNT(DISTINCT pub_year) AS years_observed,
+
+  SUM(n_papers) AS total_papers,
+
+  SUM(n_papers_with_refs) AS reference_eligible_papers,
+
+  MIN(n_subfields) AS min_annual_subfields,
+
+  MAX(n_subfields) AS max_annual_subfields
+
+FROM
+`aiwriting-488923.schcom.sample_coverage_year`
+
+GROUP BY universe
+
+ORDER BY universe;
+
+-- ============================================================
+-- SCHCOM | VERIFIED DESIGN | MODULES 6-7
+--
+-- Study: Scholarly communication, 2000-2025
+-- Snapshot: September 23, 2026
+--
+-- Focal population:
+--   English-language journal articles and reviews
+--
+-- Parallel universes:
+--   All
+--   CWTS_Core
+--
+-- Cited works:
+--   Unrestricted by language, source or document type
+--
+-- Outputs:
+--   subfield_year_eligibility
+--   cited_work_ids
+--   cited_work_lookup
+--   reference_edges
+--   reference_coverage_year
+-- ============================================================
+
+
+-- ============================================================
+-- MODULE 6
+-- SUBFIELD-YEAR ELIGIBILITY
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.subfield_year_eligibility`
+
+CLUSTER BY universe, subfield_id
+
+AS
+
+WITH grouped AS (
+
+  SELECT
+    IF(is_cwts_core, 'CWTS_Core', 'Non_Core')
+      AS source_group,
+
+    pub_year,
+    field_id,
+    ANY_VALUE(field_name) AS field_name,
+    subfield_id,
+    ANY_VALUE(subfield_name) AS subfield_name,
+
+    COUNT(*) AS n_papers,
+
+    COUNTIF(has_linked_references)
+      AS n_reference_eligible,
+
+    SUM(n_linked_references)
+      AS n_linked_reference_edges,
+
+    COUNTIF(
+      has_linked_references
+      AND n_linked_references >= 10
+    ) AS n_refs_ge10,
+
+    COUNTIF(
+      has_linked_references
+      AND n_linked_references >= 20
+    ) AS n_refs_ge20,
+
+    COUNTIF(authors_count > 0)
+      AS n_valid_authors,
+
+    COUNTIF(countries_distinct_count > 0)
+      AS n_country_observed,
+
+    COUNTIF(
+      countries_distinct_count > 0
+      AND country_authorship_coverage >= 0.80
+    ) AS n_country_high_coverage,
+
+    COUNTIF(authorships_truncated IS TRUE)
+      AS n_truncated_authorships
+
+  FROM `aiwriting-488923.schcom.papers_base`
+
+  GROUP BY
+    source_group, pub_year, field_id, subfield_id
+),
+
+universes AS (
+
+  SELECT
+    'All' AS universe,
+    pub_year,
+    field_id,
+    ANY_VALUE(field_name) AS field_name,
+    subfield_id,
+    ANY_VALUE(subfield_name) AS subfield_name,
+
+    SUM(n_papers) AS n_papers,
+    SUM(n_reference_eligible) AS n_reference_eligible,
+    SUM(n_linked_reference_edges) AS n_linked_reference_edges,
+    SUM(n_refs_ge10) AS n_refs_ge10,
+    SUM(n_refs_ge20) AS n_refs_ge20,
+    SUM(n_valid_authors) AS n_valid_authors,
+    SUM(n_country_observed) AS n_country_observed,
+    SUM(n_country_high_coverage) AS n_country_high_coverage,
+    SUM(n_truncated_authorships) AS n_truncated_authorships
+
+  FROM grouped
+  GROUP BY pub_year, field_id, subfield_id
+
+  UNION ALL
+
+  SELECT
+    'CWTS_Core' AS universe,
+    pub_year,
+    field_id,
+    field_name,
+    subfield_id,
+    subfield_name,
+    n_papers,
+    n_reference_eligible,
+    n_linked_reference_edges,
+    n_refs_ge10,
+    n_refs_ge20,
+    n_valid_authors,
+    n_country_observed,
+    n_country_high_coverage,
+    n_truncated_authorships
+
+  FROM grouped
+  WHERE source_group = 'CWTS_Core'
+)
+
+SELECT
+
+  *,
+
+  SAFE_DIVIDE(n_reference_eligible, n_papers)
+    AS reference_eligibility_rate,
+
+  SAFE_DIVIDE(n_country_observed, n_papers)
+    AS country_observed_rate,
+
+  SAFE_DIVIDE(n_country_high_coverage, n_papers)
+    AS country_high_coverage_rate,
+
+  n_reference_eligible >= 25 AS eligible_n25,
+  n_reference_eligible >= 50 AS eligible_n50,
+  n_reference_eligible >= 100 AS eligible_n100
+
+FROM universes;
+
+
+-- ============================================================
+-- MODULE 7A
+-- DISTINCT CITED-WORK IDENTIFIERS
+--
+-- One row per distinct cited work.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.cited_work_ids`
+
+CLUSTER BY cited_work_id
+
+AS
+
+SELECT DISTINCT
+  cited_id AS cited_work_id
+
+FROM
+`aiwriting-488923.schcom.papers_base` p,
+
+UNNEST(p.referenced_works_dedup) AS cited_id
+
+WHERE p.has_linked_references
+  AND cited_id IS NOT NULL
+  AND TRIM(cited_id) != '';
+
+
+ASSERT (
+  SELECT COUNT(*) = COUNT(DISTINCT cited_work_id)
+  FROM `aiwriting-488923.schcom.cited_work_ids`
+) AS 'Duplicate cited-work identifiers';
+
+
+-- ============================================================
+-- MODULE 7B
+-- CITED-WORK LOOKUP
+--
+-- Unrestricted cited-work population.
+-- Raw OpenAlex types preserved.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.cited_work_lookup`
+
+CLUSTER BY cited_work_id
+
+AS
+
+WITH cited AS (
+
+  SELECT
+
+    w.id AS cited_work_id,
+
+    w.publication_year AS cited_pub_year,
+
+    SAFE.PARSE_DATE(
+      '%Y-%m-%d',
+      w.publication_date
+    ) AS cited_pub_date,
+
+    LOWER(TRIM(w.type)) AS cited_doc_type_raw,
+
+    LOWER(TRIM(w.language)) AS cited_language,
+
+    w.primary_topic.field.id AS cited_field_id,
+    w.primary_topic.subfield.id AS cited_subfield_id,
+
+    w.primary_location.source.id AS cited_source_id,
+
+    w.open_access.is_oa AS cited_is_oa,
+
+    w.doi AS cited_doi,
+    w.ids.pmid AS cited_pmid,
+    w.ids.arxiv_id AS cited_arxiv_id,
+
+    w.updated_date AS cited_updated_date
+
+  FROM
+  `subugoe-collaborative.openalex_walden.works` w
+
+  INNER JOIN
+  `aiwriting-488923.schcom.cited_work_ids` d
+
+    ON w.id = d.cited_work_id
+
+  QUALIFY ROW_NUMBER() OVER (
+    PARTITION BY w.id
+    ORDER BY
+      w.updated_date DESC NULLS LAST,
+      w.publication_date DESC NULLS LAST
+  ) = 1
+
+)
+
+SELECT
+
+  *,
+
+  CASE
+
+    WHEN cited_doc_type_raw = 'article'
+      THEN 'article'
+
+    WHEN cited_doc_type_raw = 'review'
+      THEN 'review'
+
+    WHEN cited_doc_type_raw = 'book'
+      THEN 'book'
+
+    WHEN cited_doc_type_raw = 'book-chapter'
+      THEN 'book_chapter'
+
+    WHEN cited_doc_type_raw = 'book-review'
+      THEN 'book_review'
+
+    WHEN cited_doc_type_raw = 'preprint'
+      THEN 'preprint'
+
+    WHEN cited_doc_type_raw = 'dataset'
+      THEN 'dataset'
+
+    WHEN cited_doc_type_raw = 'dissertation'
+      THEN 'dissertation'
+
+    WHEN cited_doc_type_raw = 'report'
+      THEN 'report'
+
+    WHEN cited_doc_type_raw = 'software'
+      THEN 'software'
+
+    WHEN cited_doc_type_raw = 'software-paper'
+      THEN 'software_paper'
+
+    WHEN cited_doc_type_raw = 'conference-paper'
+      THEN 'conference_paper'
+
+    ELSE 'other'
+
+  END AS cited_object_class
+
+FROM cited;
+
+
+ASSERT (
+  SELECT COUNT(*) = COUNT(DISTINCT cited_work_id)
+  FROM `aiwriting-488923.schcom.cited_work_lookup`
+) AS 'Duplicate cited works in lookup';
+
+
+-- ============================================================
+-- VALIDATION GATE BEFORE EDGE MATERIALIZATION
+-- ============================================================
+
+SELECT
+
+  (SELECT COUNT(*)
+   FROM `aiwriting-488923.schcom.cited_work_ids`)
+    AS distinct_cited_ids,
+
+  (SELECT COUNT(*)
+   FROM `aiwriting-488923.schcom.cited_work_lookup`)
+    AS matched_cited_works,
+
+  (SELECT SUM(n_linked_references)
+   FROM `aiwriting-488923.schcom.papers_base`
+   WHERE has_linked_references)
+    AS expected_reference_edges;
+
+
+-- ============================================================
+-- MODULE 7C
+-- COMPACT REFERENCE EDGE TABLE
+--
+-- One row = focal work x cited work.
+--
+-- Do not duplicate source flags or object metadata.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.reference_edges`
+
+PARTITION BY RANGE_BUCKET(
+  pub_year,
+  GENERATE_ARRAY(2000, 2027, 1)
+)
+
+CLUSTER BY work_id, cited_work_id
+
+AS
+
+SELECT
+
+  p.work_id,
+  p.pub_year,
+
+  cited_id AS cited_work_id
+
+FROM
+`aiwriting-488923.schcom.papers_base` p,
+
+UNNEST(p.referenced_works_dedup) AS cited_id
+
+WHERE p.has_linked_references;
+
+
+-- ============================================================
+-- MODULE 7D
+-- REFERENCE COVERAGE
+--
+-- Scan edge table once and aggregate by year/Core flag.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.reference_coverage_year`
+
+AS
+
+WITH grouped AS (
+
+  SELECT
+
+    e.pub_year,
+
+    p.is_cwts_core,
+
+    COUNT(*) AS n_reference_edges,
+
+    COUNTIF(c.cited_work_id IS NOT NULL)
+      AS n_matched_edges,
+
+    COUNTIF(c.cited_pub_year IS NOT NULL)
+      AS n_dated_edges,
+
+    COUNTIF(
+      c.cited_pub_year IS NOT NULL
+      AND c.cited_pub_year <= e.pub_year
+    ) AS n_temporally_valid_edges,
+
+    COUNTIF(c.cited_field_id IS NOT NULL)
+      AS n_field_classified_edges,
+
+    COUNTIF(c.cited_subfield_id IS NOT NULL)
+      AS n_subfield_classified_edges,
+
+    COUNTIF(c.cited_doc_type_raw IS NOT NULL)
+      AS n_type_classified_edges
+
+  FROM
+  `aiwriting-488923.schcom.reference_edges` e
+
+  INNER JOIN
+  `aiwriting-488923.schcom.papers_base` p
+
+  ON e.work_id = p.work_id
+     AND e.pub_year = p.pub_year
+
+  LEFT JOIN
+  `aiwriting-488923.schcom.cited_work_lookup` c
+
+  ON e.cited_work_id = c.cited_work_id
+
+  GROUP BY
+    e.pub_year,
+    p.is_cwts_core
+
+),
+
+universes AS (
+
+  SELECT
+
+    'All' AS universe,
+    pub_year,
+
+    SUM(n_reference_edges) AS n_reference_edges,
+    SUM(n_matched_edges) AS n_matched_edges,
+    SUM(n_dated_edges) AS n_dated_edges,
+    SUM(n_temporally_valid_edges) AS n_temporally_valid_edges,
+    SUM(n_field_classified_edges) AS n_field_classified_edges,
+    SUM(n_subfield_classified_edges) AS n_subfield_classified_edges,
+    SUM(n_type_classified_edges) AS n_type_classified_edges
+
+  FROM grouped
+  GROUP BY pub_year
+
+  UNION ALL
+
+  SELECT
+
+    'CWTS_Core' AS universe,
+    pub_year,
+
+    n_reference_edges,
+    n_matched_edges,
+    n_dated_edges,
+    n_temporally_valid_edges,
+    n_field_classified_edges,
+    n_subfield_classified_edges,
+    n_type_classified_edges
+
+  FROM grouped
+  WHERE is_cwts_core
+
+)
+
+SELECT
+
+  *,
+
+  SAFE_DIVIDE(n_matched_edges, n_reference_edges)
+    AS reference_match_rate,
+
+  SAFE_DIVIDE(
+    n_temporally_valid_edges,
+    n_reference_edges
+  ) AS temporal_validity_rate,
+
+  SAFE_DIVIDE(
+    n_field_classified_edges,
+    n_reference_edges
+  ) AS field_classification_rate,
+
+  SAFE_DIVIDE(
+    n_subfield_classified_edges,
+    n_reference_edges
+  ) AS subfield_classification_rate,
+
+  SAFE_DIVIDE(
+    n_type_classified_edges,
+    n_reference_edges
+  ) AS type_classification_rate
+
+FROM universes;
+
+
+-- ============================================================
+-- FINAL VALIDATION
+-- ============================================================
+
+ASSERT (
+
+  SELECT
+    (SELECT COUNT(*)
+     FROM `aiwriting-488923.schcom.reference_edges`)
+
+    =
+
+    (SELECT SUM(n_linked_references)
+     FROM `aiwriting-488923.schcom.papers_base`)
+
+) AS 'Reference-edge count does not match focal arrays';
+
+
+SELECT
+
+  universe,
+
+  MIN(pub_year) AS first_year,
+  MAX(pub_year) AS last_year,
+
+  SUM(n_reference_edges) AS reference_edges,
+
+  ROUND(
+    100 * SAFE_DIVIDE(
+      SUM(n_matched_edges),
+      SUM(n_reference_edges)
+    ), 2
+  ) AS matched_pct,
+
+  ROUND(
+    100 * SAFE_DIVIDE(
+      SUM(n_temporally_valid_edges),
+      SUM(n_reference_edges)
+    ), 2
+  ) AS temporally_valid_pct,
+
+  ROUND(
+    100 * SAFE_DIVIDE(
+      SUM(n_subfield_classified_edges),
+      SUM(n_reference_edges)
+    ), 2
+  ) AS subfield_classified_pct,
+
+  ROUND(
+    100 * SAFE_DIVIDE(
+      SUM(n_type_classified_edges),
+      SUM(n_reference_edges)
+    ), 2
+  ) AS type_classified_pct
+
+FROM
+`aiwriting-488923.schcom.reference_coverage_year`
+
+GROUP BY universe
+
+ORDER BY universe;
+
+
+-- ============================================================
+-- SCHCOM
+-- SOURCE-YEAR DATA VALIDITY EXCLUSIONS
+--
+-- Output:
+--   aiwriting-488923.schcom.analysis_exclusions
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.analysis_exclusions`
+AS
+
+SELECT
+  'https://openalex.org/S4210212300' AS source_id,
+  2000 AS pub_year,
+
+  'systematic_temporal_inconsistency' AS exclusion_reason,
+
+  'All records assigned to 2000-01-01; '
+  || 'large number of future-dated references; '
+  || 'extreme anomalous publication volume'
+  AS exclusion_detail,
+
+  DATE '2026-09-23' AS snapshot_date;
+
+-- ============================================================
+-- SCHCOM
+-- ANALYTICALLY VALIDATED FOCAL PAPERS
+--
+-- Does not copy the full paper table.
+-- ============================================================
+
+CREATE OR REPLACE VIEW
+`aiwriting-488923.schcom.papers_analysis`
+AS
+
+SELECT p.*
+
+FROM
+`aiwriting-488923.schcom.papers_base` p
+
+LEFT JOIN
+`aiwriting-488923.schcom.analysis_exclusions` x
+
+ON p.source_id = x.source_id
+AND p.pub_year = x.pub_year
+
+WHERE x.source_id IS NULL;
+
+-- ============================================================
+-- SCHCOM
+-- ANALYTICALLY VALIDATED REFERENCE EDGES
+-- ============================================================
+
+CREATE OR REPLACE VIEW
+`aiwriting-488923.schcom.reference_edges_analysis`
+AS
+
+SELECT e.*
+
+FROM
+`aiwriting-488923.schcom.reference_edges` e
+
+JOIN
+`aiwriting-488923.schcom.papers_base` p
+
+ON e.work_id = p.work_id
+AND e.pub_year = p.pub_year
+
+LEFT JOIN
+`aiwriting-488923.schcom.analysis_exclusions` x
+
+ON p.source_id = x.source_id
+AND p.pub_year = x.pub_year
+
+WHERE x.source_id IS NULL;
