@@ -1,0 +1,4213 @@
+
+-- ============================================================
+-- SCHCOM | SEC1
+-- SOCIO-EPISTEMIC COUPLING: MEASUREMENT CONSTRUCTION
+--
+-- Period: 2000-2025
+-- Snapshot: September 23, 2026
+--
+-- Inputs:
+--   schcom.paper_metrics
+--   schcom.paper_cited_field_counts
+--   schcom.papers_base
+--   schcom.source_panel
+--
+-- Outputs:
+--   schcom.sec_paper_measures
+--   schcom.sec_annual_coverage
+--   schcom.sec_sample_diagnostics
+--
+-- No original Works or reference-edge scan.
+-- ============================================================
+
+-- ============================================================
+-- 0. BASIC INPUT VALIDATION
+-- ============================================================
+
+ASSERT (
+  SELECT COUNT(*) = COUNT(DISTINCT work_id)
+  FROM `aiwriting-488923.schcom.paper_metrics`
+) AS 'paper_metrics contains duplicate work IDs';
+
+ASSERT (
+  SELECT COUNT(*) = COUNT(DISTINCT work_id)
+  FROM `aiwriting-488923.schcom.papers_base`
+) AS 'papers_base contains duplicate work IDs';
+
+ASSERT (
+  SELECT COUNT(*) = COUNT(DISTINCT source_id)
+  FROM `aiwriting-488923.schcom.source_panel`
+) AS 'source_panel contains duplicate source IDs';
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM `aiwriting-488923.schcom.paper_cited_field_counts`
+  WHERE n_refs <= 0
+     OR cited_field_id IS NULL
+) AS 'Invalid cited-field counts';
+
+-- ============================================================
+-- 1. EXACT RAREFACTION PROBABILITY FUNCTION
+--
+-- Probability of observing at least one reference
+-- to a cited field in m draws without replacement.
+--
+-- Returns NULL if n < m.
+-- ============================================================
+-- ============================================================
+-- 1. EXACT RAREFACTION INCLUSION PROBABILITY
+--
+-- P(at least one reference to field g in m draws)
+--
+-- Handles:
+--   n < m          -> NULL
+--   ng = 0         -> 0
+--   n - ng < m     -> 1
+--   all other cases -> exact hypergeometric probability
+--
+-- SAFE.LN prevents LN(0) evaluation errors.
+-- ============================================================
+
+CREATE TEMP FUNCTION inclusion_probability(
+    n INT64,
+    ng INT64,
+    m INT64
+)
+RETURNS FLOAT64
+AS (
+    CASE
+        WHEN n IS NULL OR ng IS NULL OR m IS NULL
+            THEN NULL
+
+        WHEN n < m OR ng < 0 OR ng > n OR m <= 0
+            THEN NULL
+
+        WHEN ng = 0
+            THEN 0.0
+
+        WHEN n - ng < m
+            THEN 1.0
+
+        ELSE
+    1.0 - EXP(
+        (
+            SELECT SUM(
+                LN(
+                    GREATEST(
+                        SAFE_DIVIDE(
+                            CAST(n - ng - j AS FLOAT64),
+                            CAST(n - j AS FLOAT64)
+                        ),
+                        1e-300
+                    )
+                )
+            )
+            FROM UNNEST(
+                GENERATE_ARRAY(0, m - 1)
+            ) AS j
+        )
+    )
+END
+);
+-- ============================================================
+-- 2. CONSTRUCT BASE SOCIAL VARIABLES
+--
+-- One row per paper.
+-- ============================================================
+
+CREATE TEMP TABLE sec_base AS
+
+SELECT
+    p.work_id,
+    p.pub_year,
+    p.field_id,
+    p.subfield_id,
+    b.topic_id,
+    p.source_id,
+    p.doc_type,
+
+    p.is_cwts_core,
+    p.is_in_doaj,
+    p.is_fully_oa,
+
+    COALESCE(sp.in_panel_26, FALSE)
+      AS in_fixed26,
+
+    p.authors_count,
+
+    p.countries_distinct_count,
+
+    p.country_authorship_coverage,
+
+    p.authorships_truncated,
+
+    b.observed_authorships_count,
+
+    b.authorships_with_country,
+
+    b.institutions_distinct_count,
+
+    p.n_valid_field_refs,
+
+    p.n_valid_subfield_refs,
+
+    p.n_linked_refs,
+
+    p.field_entropy,
+
+    p.field_hhi,
+
+    p.effective_cited_fields,
+
+    p.share_cross_field,
+
+    p.subfield_entropy,
+
+    p.effective_cited_subfields,
+
+    -- ----------------------------------------------
+    -- Team-size categories
+    -- ----------------------------------------------
+
+    CASE
+      WHEN p.authors_count IS NULL
+        OR p.authors_count < 1 THEN 'Unknown'
+      WHEN p.authors_count = 1 THEN '01_Solo'
+      WHEN p.authors_count BETWEEN 2 AND 3 THEN '02_Small'
+      WHEN p.authors_count BETWEEN 4 AND 6 THEN '03_Medium'
+      WHEN p.authors_count BETWEEN 7 AND 10 THEN '04_Large'
+      WHEN p.authors_count BETWEEN 11 AND 30 THEN '05_VeryLarge'
+      ELSE '06_Hyper'
+    END AS team_category,
+
+    -- ----------------------------------------------
+    -- Geographic configuration
+    -- ----------------------------------------------
+
+    CASE
+      WHEN p.countries_distinct_count IS NULL
+        OR p.countries_distinct_count < 1
+        THEN 'Unknown'
+      WHEN p.countries_distinct_count = 1
+        THEN '01_OneCountry'
+      WHEN p.countries_distinct_count = 2
+        THEN '02_TwoCountries'
+      ELSE '03_ThreePlusCountries'
+    END AS country_category,
+
+    -- ----------------------------------------------
+    -- Data-quality flags
+    -- ----------------------------------------------
+
+    (
+      p.authors_count >= 1
+      AND COALESCE(p.authorships_truncated, FALSE) = FALSE
+    ) AS valid_authorship,
+
+    (
+      p.countries_distinct_count >= 1
+      AND p.country_authorship_coverage > 0
+    ) AS valid_country,
+
+    (
+      p.countries_distinct_count >= 1
+      AND p.country_authorship_coverage >= 0.8
+    ) AS country_coverage_80,
+
+    (
+      p.countries_distinct_count >= 1
+      AND p.country_authorship_coverage >= 0.999999
+    ) AS country_coverage_complete,
+
+    -- ----------------------------------------------
+    -- Rarefaction eligibility
+    -- ----------------------------------------------
+
+    p.n_valid_field_refs >= 5 AS eligible_richness_5,
+    p.n_valid_field_refs >= 10 AS eligible_richness_10,
+    p.n_valid_field_refs >= 20 AS eligible_richness_20
+
+FROM
+`aiwriting-488923.schcom.paper_metrics` p
+
+JOIN
+`aiwriting-488923.schcom.papers_base` b
+USING (work_id)
+
+LEFT JOIN
+`aiwriting-488923.schcom.source_panel` sp
+ON p.source_id = sp.source_id
+
+WHERE p.pub_year BETWEEN 2000 AND 2025;
+
+-- ============================================================
+-- 3. REFERENCE-COUNT MARGIN CHECK
+--
+-- Every paper's field-count total must equal
+-- n_valid_field_refs.
+-- ============================================================
+
+CREATE TEMP TABLE field_margins AS
+
+SELECT
+    work_id,
+    SUM(n_refs) AS summed_field_refs,
+    COUNT(*) AS n_cited_fields
+FROM
+`aiwriting-488923.schcom.paper_cited_field_counts`
+GROUP BY work_id;
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM sec_base b
+  LEFT JOIN field_margins f USING (work_id)
+  WHERE b.n_valid_field_refs !=
+        COALESCE(f.summed_field_refs, 0)
+) AS 'Cited-field reference margins do not match paper_metrics';
+
+-- ============================================================
+-- 4. EXACT RAREFIED FIELD RICHNESS
+--
+-- One row per paper with >= 5 field-classified refs.
+--
+-- Calculate expected number of distinct cited fields
+-- in samples of 5, 10, and 20 references.
+-- ============================================================
+-- ============================================================
+-- 4. EXACT RAREFIED FIELD RICHNESS
+--
+-- One row per paper with >= 5 field-classified refs.
+--
+-- Expected number of distinct cited fields
+-- in samples of 5, 10, and 20 references.
+-- ============================================================
+
+CREATE TEMP TABLE rarefaction AS
+
+WITH eligible_fields AS (
+
+    SELECT
+        f.work_id,
+        f.n_refs AS ng,
+        b.n_valid_field_refs AS n
+
+    FROM
+    `aiwriting-488923.schcom.paper_cited_field_counts` f
+
+    JOIN sec_base b
+    USING (work_id)
+
+    WHERE b.n_valid_field_refs >= 5
+      AND f.n_refs > 0
+
+),
+
+field_probabilities AS (
+
+    SELECT
+        work_id,
+        n,
+        ng,
+
+        inclusion_probability(n, ng, 5)
+            AS p5,
+
+        IF(
+            n >= 10,
+            inclusion_probability(n, ng, 10),
+            NULL
+        ) AS p10,
+
+        IF(
+            n >= 20,
+            inclusion_probability(n, ng, 20),
+            NULL
+        ) AS p20
+
+    FROM eligible_fields
+
+)
+
+SELECT
+    work_id,
+
+    SUM(p5) AS richness_5,
+
+    IF(
+        MAX(n) >= 10,
+        SUM(p10),
+        NULL
+    ) AS richness_10,
+
+    IF(
+        MAX(n) >= 20,
+        SUM(p20),
+        NULL
+    ) AS richness_20
+
+FROM field_probabilities
+
+GROUP BY work_id;
+-- ============================================================
+-- 5. MATERIALIZE PAPER-LEVEL MEASURES
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec_paper_measures`
+
+PARTITION BY RANGE_BUCKET(
+    pub_year,
+    GENERATE_ARRAY(2000, 2027, 1)
+)
+
+CLUSTER BY subfield_id, source_id
+
+AS
+
+SELECT
+    b.*,
+
+    r.richness_5,
+    r.richness_10,
+    r.richness_20,
+
+    -- Reference-standardized primary outcome
+    r.richness_10 AS primary_epistemic_breadth,
+
+    -- Social-configuration labels
+    CONCAT(
+      b.team_category,
+      '__',
+      b.country_category
+    ) AS social_configuration,
+
+    -- Primary eligible sample
+    (
+      b.valid_authorship
+      AND b.valid_country
+      AND b.eligible_richness_10
+    ) AS eligible_sec_primary,
+
+    -- Higher-confidence sample
+    (
+      b.valid_authorship
+      AND b.country_coverage_80
+      AND b.eligible_richness_10
+    ) AS eligible_sec_coverage80,
+
+    -- Complete-country-coverage sample
+    (
+      b.valid_authorship
+      AND b.country_coverage_complete
+      AND b.eligible_richness_10
+    ) AS eligible_sec_complete_country,
+
+    -- Authorship truncation sensitivity
+    (
+      b.valid_authorship
+      AND b.valid_country
+      AND b.eligible_richness_10
+      AND b.authors_count <= 100
+    ) AS eligible_sec_max100,
+
+    (
+      b.valid_authorship
+      AND b.valid_country
+      AND b.eligible_richness_10
+      AND b.authors_count <= 200
+    ) AS eligible_sec_max200,
+
+    (
+      b.valid_authorship
+      AND b.valid_country
+      AND b.eligible_richness_10
+      AND b.authors_count <= 500
+    ) AS eligible_sec_max500
+
+FROM sec_base b
+
+LEFT JOIN rarefaction r
+USING (work_id);
+
+-- ============================================================
+-- 6. VALIDATE OUTPUT
+-- ============================================================
+
+ASSERT (
+  SELECT COUNT(*) = COUNT(DISTINCT work_id)
+  FROM `aiwriting-488923.schcom.sec_paper_measures`
+) AS 'SEC output contains duplicate work IDs';
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM `aiwriting-488923.schcom.sec_paper_measures`
+  WHERE
+      (richness_5 IS NOT NULL
+       AND (richness_5 < 1 - 1e-8
+            OR richness_5 > LEAST(5, n_valid_field_refs) + 1e-8))
+
+      OR (richness_10 IS NOT NULL
+          AND (richness_10 < 1 - 1e-8
+               OR richness_10 > 10 + 1e-8))
+
+      OR (richness_20 IS NOT NULL
+          AND (richness_20 < 1 - 1e-8
+               OR richness_20 > 20 + 1e-8))
+) AS 'Rarefaction values outside mathematical bounds';
+
+-- ============================================================
+-- 7. ANNUAL COVERAGE
+--
+-- Three nested journal universes.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec_annual_coverage`
+AS
+
+WITH universes AS (
+
+    SELECT
+      'All' AS universe,
+      *
+    FROM `aiwriting-488923.schcom.sec_paper_measures`
+
+    UNION ALL
+
+    SELECT
+      'CWTS_Core' AS universe,
+      *
+    FROM `aiwriting-488923.schcom.sec_paper_measures`
+    WHERE is_cwts_core
+
+    UNION ALL
+
+    SELECT
+      'CWTS_Core_Fixed26' AS universe,
+      *
+    FROM `aiwriting-488923.schcom.sec_paper_measures`
+    WHERE is_cwts_core AND in_fixed26
+)
+
+SELECT
+    universe,
+    pub_year,
+
+    COUNT(*) AS n_papers,
+
+    COUNTIF(n_valid_field_refs >= 5)
+      AS n_eligible_richness5,
+
+    COUNTIF(n_valid_field_refs >= 10)
+      AS n_eligible_richness10,
+
+    COUNTIF(n_valid_field_refs >= 20)
+      AS n_eligible_richness20,
+
+    COUNTIF(valid_authorship)
+      AS n_valid_authorship,
+
+    COUNTIF(valid_country)
+      AS n_valid_country,
+
+    COUNTIF(country_coverage_80)
+      AS n_country_coverage80,
+
+    COUNTIF(country_coverage_complete)
+      AS n_country_complete,
+
+    COUNTIF(eligible_sec_primary)
+      AS n_sec_primary,
+
+    COUNTIF(eligible_sec_coverage80)
+      AS n_sec_coverage80,
+
+    COUNTIF(eligible_sec_complete_country)
+      AS n_sec_complete_country,
+
+    COUNTIF(eligible_sec_max100)
+      AS n_sec_max100,
+
+    COUNTIF(eligible_sec_max200)
+      AS n_sec_max200,
+
+    COUNTIF(eligible_sec_max500)
+      AS n_sec_max500,
+
+    SAFE_DIVIDE(
+      COUNTIF(eligible_sec_primary),
+      COUNT(*)
+    ) AS share_sec_primary,
+
+    AVG(
+      IF(
+        eligible_sec_primary,
+        richness_10,
+        NULL
+      )
+    ) AS mean_richness_10,
+
+    AVG(
+      IF(
+        eligible_sec_primary,
+        authors_count,
+        NULL
+      )
+    ) AS mean_authors,
+
+    AVG(
+      IF(
+        eligible_sec_primary,
+        countries_distinct_count,
+        NULL
+      )
+    ) AS mean_countries
+
+FROM universes
+
+GROUP BY universe, pub_year;
+
+-- ============================================================
+-- 8. OVERALL SAMPLE DIAGNOSTICS
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec_sample_diagnostics`
+AS
+
+SELECT
+    universe,
+
+    SUM(n_papers) AS n_papers,
+
+    SUM(n_eligible_richness5)
+      AS n_eligible_richness5,
+
+    SUM(n_eligible_richness10)
+      AS n_eligible_richness10,
+
+    SUM(n_eligible_richness20)
+      AS n_eligible_richness20,
+
+    SUM(n_sec_primary)
+      AS n_sec_primary,
+
+    SUM(n_sec_coverage80)
+      AS n_sec_coverage80,
+
+    SUM(n_sec_complete_country)
+      AS n_sec_complete_country,
+
+    SUM(n_sec_max100)
+      AS n_sec_max100,
+
+    SUM(n_sec_max200)
+      AS n_sec_max200,
+
+    SUM(n_sec_max500)
+      AS n_sec_max500,
+
+    ROUND(
+      100 * SAFE_DIVIDE(
+        SUM(n_sec_primary),
+        SUM(n_papers)
+      ),
+      2
+    ) AS pct_sec_primary
+
+FROM
+`aiwriting-488923.schcom.sec_annual_coverage`
+
+GROUP BY universe;
+
+-- ============================================================
+-- 9. DISPLAY VALIDATION RESULTS
+-- ============================================================
+
+SELECT *
+FROM `aiwriting-488923.schcom.sec_sample_diagnostics`
+ORDER BY universe;
+
+SELECT
+    universe,
+    pub_year,
+    n_papers,
+    n_sec_primary,
+    ROUND(100 * share_sec_primary, 2)
+      AS pct_primary,
+    ROUND(mean_richness_10, 4)
+      AS mean_richness_10,
+    ROUND(mean_authors, 3)
+      AS mean_authors,
+    ROUND(mean_countries, 3)
+      AS mean_countries
+FROM
+`aiwriting-488923.schcom.sec_annual_coverage`
+ORDER BY universe, pub_year;
+
+
+
+-- ============================================================
+-- SCHCOM | SEC1 FINAL SAMPLE DIAGNOSTIC
+--
+-- No OpenAlex or reference-edge scan.
+-- ============================================================
+
+WITH universes AS (
+
+  SELECT
+    'All' AS universe,
+    *
+  FROM `aiwriting-488923.schcom.sec_paper_measures`
+
+  UNION ALL
+
+  SELECT
+    'CWTS_Core' AS universe,
+    *
+  FROM `aiwriting-488923.schcom.sec_paper_measures`
+  WHERE is_cwts_core
+
+  UNION ALL
+
+  SELECT
+    'CWTS_Core_Fixed26' AS universe,
+    *
+  FROM `aiwriting-488923.schcom.sec_paper_measures`
+  WHERE is_cwts_core AND in_fixed26
+)
+
+SELECT
+  universe,
+  pub_year,
+
+  COUNT(*) AS total_papers,
+
+  COUNTIF(n_valid_field_refs >= 10)
+    AS eligible_reference10,
+
+  COUNTIF(valid_authorship)
+    AS eligible_authorship,
+
+  COUNTIF(valid_country)
+    AS eligible_country,
+
+  COUNTIF(
+    n_valid_field_refs >= 10
+    AND valid_authorship
+  ) AS eligible_ref_and_authorship,
+
+  COUNTIF(
+    n_valid_field_refs >= 10
+    AND valid_authorship
+    AND valid_country
+  ) AS eligible_all,
+
+  COUNTIF(
+    n_valid_field_refs >= 10
+    AND valid_authorship
+    AND country_coverage_80
+  ) AS eligible_coverage80,
+
+  COUNTIF(
+    n_valid_field_refs >= 10
+    AND valid_authorship
+    AND country_coverage_complete
+  ) AS eligible_complete_country,
+
+  ROUND(
+    100 * SAFE_DIVIDE(
+      COUNTIF(
+        n_valid_field_refs >= 10
+        AND valid_authorship
+        AND valid_country
+      ),
+      COUNT(*)
+    ),
+    2
+  ) AS pct_eligible_all
+
+FROM universes
+
+GROUP BY universe, pub_year
+
+ORDER BY universe, pub_year;
+
+
+
+-- ============================================================
+-- SCHCOM | SEC2
+-- SOCIO-EPISTEMIC COUPLING
+-- ANALYTICAL CELLS AND COMMON-SUPPORT DIAGNOSTICS
+--
+-- Period: 2000-2025
+-- Snapshot: September 6, 2026
+--
+-- PRIMARY:
+--   CWTS Core
+--   Country authorship coverage >= 80%
+--   Valid non-truncated authorship
+--   >= 10 valid field-classified references
+--
+-- PARALLEL UNIVERSES:
+--   All
+--   CWTS_Core
+--   CWTS_Core_Fixed26
+--
+-- OUTPUT TABLES:
+--   1. sec2_cells
+--   2. sec2_topic_cells
+--   3. sec2_overlap
+--   4. sec2_topic_overlap
+--   5. sec2_sample_diagnostics
+--   6. sec2_annual_diagnostics
+--
+-- No original OpenAlex Works scan.
+-- No reference-edge scan.
+-- ============================================================
+
+-- ============================================================
+-- 0. INPUT VALIDATION
+-- ============================================================
+
+ASSERT (
+  SELECT COUNT(*) = COUNT(DISTINCT work_id)
+  FROM `aiwriting-488923.schcom.sec_paper_measures`
+) AS 'SEC1 contains duplicate work IDs';
+
+-- ============================================================
+-- 1. CONSTRUCT BASE ANALYTICAL POPULATION
+--
+-- Keep:
+--   all three universes
+--   both document types
+--   topic ID
+--   social configuration
+--   epistemic measures
+--
+-- Use >=80% country coverage.
+-- ============================================================
+
+CREATE TEMP TABLE sec2_base AS
+
+WITH eligible AS (
+
+    SELECT
+
+        work_id,
+        pub_year,
+        field_id,
+        subfield_id,
+        topic_id,
+        source_id,
+        doc_type,
+
+        is_cwts_core,
+        in_fixed26,
+
+        authors_count,
+        countries_distinct_count,
+        country_authorship_coverage,
+
+        team_category,
+        country_category,
+
+        richness_5,
+        richness_10,
+        richness_20,
+
+        effective_cited_fields,
+        share_cross_field,
+        field_hhi,
+
+        n_valid_field_refs,
+
+        eligible_sec_coverage80
+
+    FROM
+    `aiwriting-488923.schcom.sec_paper_measures`
+
+    WHERE pub_year BETWEEN 2000 AND 2025
+      AND eligible_sec_coverage80 = TRUE
+      AND richness_10 IS NOT NULL
+      AND subfield_id IS NOT NULL
+
+)
+
+SELECT
+
+    universe,
+
+    e.*
+
+FROM eligible e,
+
+UNNEST(
+    ARRAY_CONCAT(
+
+        ['All'],
+
+        IF(
+            is_cwts_core,
+            ['CWTS_Core'],
+            ARRAY<STRING>[]
+        ),
+
+        IF(
+            is_cwts_core
+            AND in_fixed26,
+            ['CWTS_Core_Fixed26'],
+            ARRAY<STRING>[]
+        )
+
+    )
+) AS universe;
+
+-- ============================================================
+-- 2. VALIDATE SOCIAL CLASSIFICATION
+-- ============================================================
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM sec2_base
+  WHERE team_category = 'Unknown'
+     OR country_category = 'Unknown'
+     OR authors_count < 1
+     OR countries_distinct_count < 1
+     OR richness_10 < 1 - 1e-8
+     OR richness_10 > 10 + 1e-8
+) AS 'Invalid SEC2 analytical classification';
+
+-- ============================================================
+-- 3. SUBFIELD-YEAR ANALYTICAL CELLS
+--
+-- One row:
+--   universe x year x subfield
+--   x team category x country category
+--   x document type
+--
+-- Preserve counts, means, variances, and sums.
+--
+-- The doc_type dimension allows article-only
+-- sensitivity without rescanning papers.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec2_cells`
+
+PARTITION BY RANGE_BUCKET(
+    pub_year,
+    GENERATE_ARRAY(2000, 2027, 1)
+)
+
+CLUSTER BY universe, subfield_id
+
+AS
+
+SELECT
+
+    universe,
+    pub_year,
+    field_id,
+    subfield_id,
+
+    team_category,
+    country_category,
+    doc_type,
+
+    COUNT(*) AS n_papers,
+
+    COUNT(DISTINCT work_id) AS n_unique_papers,
+
+    -- ----------------------------------------------
+    -- Primary epistemic outcome
+    -- ----------------------------------------------
+
+    AVG(richness_10) AS mean_richness_10,
+
+    VAR_SAMP(richness_10) AS variance_richness_10,
+
+    SUM(richness_10) AS sum_richness_10,
+
+    SUM(
+        POW(richness_10, 2)
+    ) AS sumsq_richness_10,
+
+    -- ----------------------------------------------
+    -- Alternative rarefaction thresholds
+    -- ----------------------------------------------
+
+    AVG(richness_5) AS mean_richness_5,
+
+    COUNTIF(richness_20 IS NOT NULL)
+        AS n_richness_20,
+
+    AVG(richness_20) AS mean_richness_20,
+
+    -- ----------------------------------------------
+    -- Other epistemic outcomes
+    -- ----------------------------------------------
+
+    AVG(effective_cited_fields)
+        AS mean_effective_fields,
+
+    AVG(share_cross_field)
+        AS mean_cross_field,
+
+    AVG(field_hhi)
+        AS mean_field_hhi,
+
+    -- ----------------------------------------------
+    -- Social organization
+    -- ----------------------------------------------
+
+    AVG(authors_count)
+        AS mean_authors,
+
+    AVG(countries_distinct_count)
+        AS mean_countries,
+
+    AVG(country_authorship_coverage)
+        AS mean_country_coverage,
+
+    AVG(n_valid_field_refs)
+        AS mean_valid_field_refs
+
+FROM sec2_base
+
+GROUP BY
+    universe,
+    pub_year,
+    field_id,
+    subfield_id,
+    team_category,
+    country_category,
+    doc_type;
+
+-- ============================================================
+-- 4. TOPIC-YEAR ANALYTICAL CELLS
+--
+-- More restrictive comparison:
+--   same primary topic
+--   same year
+--   same social configuration
+--
+-- This addresses research-specialty composition.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec2_topic_cells`
+
+PARTITION BY RANGE_BUCKET(
+    pub_year,
+    GENERATE_ARRAY(2000, 2027, 1)
+)
+
+CLUSTER BY universe, subfield_id
+
+AS
+
+SELECT
+
+    universe,
+    pub_year,
+    field_id,
+    subfield_id,
+    topic_id,
+
+    team_category,
+    country_category,
+    doc_type,
+
+    COUNT(*) AS n_papers,
+
+    AVG(richness_10)
+        AS mean_richness_10,
+
+    VAR_SAMP(richness_10)
+        AS variance_richness_10,
+
+    SUM(richness_10)
+        AS sum_richness_10,
+
+    SUM(POW(richness_10, 2))
+        AS sumsq_richness_10,
+
+    AVG(richness_5)
+        AS mean_richness_5,
+
+    COUNTIF(richness_20 IS NOT NULL)
+        AS n_richness_20,
+
+    AVG(richness_20)
+        AS mean_richness_20,
+
+    AVG(effective_cited_fields)
+        AS mean_effective_fields,
+
+    AVG(share_cross_field)
+        AS mean_cross_field,
+
+    AVG(field_hhi)
+        AS mean_field_hhi,
+
+    AVG(authors_count)
+        AS mean_authors,
+
+    AVG(countries_distinct_count)
+        AS mean_countries,
+
+    AVG(n_valid_field_refs)
+        AS mean_valid_field_refs
+
+FROM sec2_base
+
+WHERE topic_id IS NOT NULL
+
+GROUP BY
+    universe,
+    pub_year,
+    field_id,
+    subfield_id,
+    topic_id,
+    team_category,
+    country_category,
+    doc_type;
+
+-- ============================================================
+-- 5. SUBFIELD-YEAR COMMON SUPPORT
+--
+-- For each team-size category, compare:
+--   1 country
+--   2 countries
+--   3+ countries
+--
+-- Minimum 30 papers in each comparison group.
+--
+-- Pool article/review counts for initial overlap
+-- diagnostics; doc-type adjustment comes later.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec2_overlap`
+
+AS
+
+WITH pooled AS (
+
+    SELECT
+
+        universe,
+        pub_year,
+        subfield_id,
+        team_category,
+        country_category,
+
+        SUM(n_papers) AS n_papers
+
+    FROM
+    `aiwriting-488923.schcom.sec2_cells`
+
+    GROUP BY
+        universe,
+        pub_year,
+        subfield_id,
+        team_category,
+        country_category
+
+),
+
+wide AS (
+
+    SELECT
+
+        universe,
+        pub_year,
+        subfield_id,
+        team_category,
+
+        SUM(
+            IF(
+                country_category = '01_OneCountry',
+                n_papers,
+                0
+            )
+        ) AS n_one_country,
+
+        SUM(
+            IF(
+                country_category = '02_TwoCountries',
+                n_papers,
+                0
+            )
+        ) AS n_two_countries,
+
+        SUM(
+            IF(
+                country_category = '03_ThreePlusCountries',
+                n_papers,
+                0
+            )
+        ) AS n_threeplus_countries
+
+    FROM pooled
+
+    GROUP BY
+        universe,
+        pub_year,
+        subfield_id,
+        team_category
+
+)
+
+SELECT
+
+    *,
+
+    n_one_country >= 30
+      AND n_two_countries >= 30
+        AS eligible_one_vs_two,
+
+    n_one_country >= 30
+      AND n_threeplus_countries >= 30
+        AS eligible_one_vs_threeplus,
+
+    n_one_country >= 30
+      AND n_two_countries >= 30
+      AND n_threeplus_countries >= 30
+        AS eligible_all_three
+
+FROM wide;
+
+-- ============================================================
+-- 6. TOPIC-YEAR COMMON SUPPORT
+--
+-- More stringent:
+--   >= 20 papers per country group.
+--
+-- Lower threshold because topics are narrower.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec2_topic_overlap`
+
+AS
+
+WITH pooled AS (
+
+    SELECT
+
+        universe,
+        pub_year,
+        subfield_id,
+        topic_id,
+        team_category,
+        country_category,
+
+        SUM(n_papers) AS n_papers
+
+    FROM
+    `aiwriting-488923.schcom.sec2_topic_cells`
+
+    GROUP BY
+        universe,
+        pub_year,
+        subfield_id,
+        topic_id,
+        team_category,
+        country_category
+
+),
+
+wide AS (
+
+    SELECT
+
+        universe,
+        pub_year,
+        subfield_id,
+        topic_id,
+        team_category,
+
+        SUM(
+            IF(
+                country_category = '01_OneCountry',
+                n_papers,
+                0
+            )
+        ) AS n_one_country,
+
+        SUM(
+            IF(
+                country_category = '02_TwoCountries',
+                n_papers,
+                0
+            )
+        ) AS n_two_countries,
+
+        SUM(
+            IF(
+                country_category = '03_ThreePlusCountries',
+                n_papers,
+                0
+            )
+        ) AS n_threeplus_countries
+
+    FROM pooled
+
+    GROUP BY
+        universe,
+        pub_year,
+        subfield_id,
+        topic_id,
+        team_category
+
+)
+
+SELECT
+
+    *,
+
+    n_one_country >= 20
+      AND n_two_countries >= 20
+        AS eligible_one_vs_two,
+
+    n_one_country >= 20
+      AND n_threeplus_countries >= 20
+        AS eligible_one_vs_threeplus,
+
+    n_one_country >= 20
+      AND n_two_countries >= 20
+      AND n_threeplus_countries >= 20
+        AS eligible_all_three
+
+FROM wide;
+
+-- ============================================================
+-- 7. SAMPLE DIAGNOSTICS
+--
+-- Count papers, analytical cells, and support coverage.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec2_sample_diagnostics`
+
+AS
+
+WITH population AS (
+
+    SELECT
+
+        universe,
+
+        COUNT(*) AS n_papers,
+
+        COUNT(DISTINCT work_id)
+            AS n_unique_papers,
+
+        COUNT(DISTINCT subfield_id)
+            AS n_subfields,
+
+        COUNT(DISTINCT topic_id)
+            AS n_topics,
+
+        COUNTIF(topic_id IS NOT NULL)
+            AS n_topic_classified,
+
+        COUNTIF(doc_type = 'article')
+            AS n_articles,
+
+        COUNTIF(doc_type = 'review')
+            AS n_reviews
+
+    FROM sec2_base
+
+    GROUP BY universe
+
+),
+
+support AS (
+
+    SELECT
+
+        universe,
+
+        COUNT(*) AS n_subfield_team_year_cells,
+
+        COUNTIF(eligible_one_vs_two)
+            AS n_supported_one_vs_two,
+
+        COUNTIF(eligible_one_vs_threeplus)
+            AS n_supported_one_vs_threeplus,
+
+        COUNTIF(eligible_all_three)
+            AS n_supported_all_three
+
+    FROM
+    `aiwriting-488923.schcom.sec2_overlap`
+
+    GROUP BY universe
+
+),
+
+topic_support AS (
+
+    SELECT
+
+        universe,
+
+        COUNT(*) AS n_topic_team_year_cells,
+
+        COUNTIF(eligible_one_vs_two)
+            AS n_topic_supported_one_vs_two,
+
+        COUNTIF(eligible_one_vs_threeplus)
+            AS n_topic_supported_one_vs_threeplus
+
+    FROM
+    `aiwriting-488923.schcom.sec2_topic_overlap`
+
+    GROUP BY universe
+
+)
+
+SELECT
+    p.*,
+    s.* EXCEPT(universe),
+    t.* EXCEPT(universe)
+
+FROM population p
+
+LEFT JOIN support s USING (universe)
+LEFT JOIN topic_support t USING (universe);
+
+-- ============================================================
+-- 8. ANNUAL SUPPORT DIAGNOSTICS
+--
+-- Important:
+--   Report support separately by team category.
+--   This identifies unsupported social configurations.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec2_annual_diagnostics`
+
+AS
+
+SELECT
+
+    universe,
+    pub_year,
+    team_category,
+
+    COUNT(*) AS n_subfield_year_cells,
+
+    COUNTIF(eligible_one_vs_two)
+        AS n_supported_one_vs_two,
+
+    COUNTIF(eligible_one_vs_threeplus)
+        AS n_supported_one_vs_threeplus,
+
+    COUNTIF(eligible_all_three)
+        AS n_supported_all_three,
+
+    ROUND(
+        100 * SAFE_DIVIDE(
+            COUNTIF(eligible_one_vs_two),
+            COUNT(*)
+        ),
+        2
+    ) AS pct_supported_one_vs_two,
+
+    ROUND(
+        100 * SAFE_DIVIDE(
+            COUNTIF(eligible_one_vs_threeplus),
+            COUNT(*)
+        ),
+        2
+    ) AS pct_supported_one_vs_threeplus
+
+FROM
+`aiwriting-488923.schcom.sec2_overlap`
+
+GROUP BY
+    universe,
+    pub_year,
+    team_category;
+
+-- ============================================================
+-- 9. FINAL VALIDATION
+-- ============================================================
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM
+  `aiwriting-488923.schcom.sec2_cells`
+  WHERE n_papers != n_unique_papers
+) AS 'Duplicate papers within SEC2 analytical cells';
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM
+  `aiwriting-488923.schcom.sec2_cells`
+  WHERE mean_richness_10 < 1 - 1e-8
+     OR mean_richness_10 > 10 + 1e-8
+) AS 'Invalid mean rarefied richness';
+
+-- ============================================================
+-- 10. DISPLAY OUTPUTS
+-- ============================================================
+
+SELECT *
+FROM `aiwriting-488923.schcom.sec2_sample_diagnostics`
+ORDER BY universe;
+
+SELECT *
+FROM `aiwriting-488923.schcom.sec2_annual_diagnostics`
+ORDER BY universe, pub_year, team_category;
+
+
+
+-- ============================================================
+-- SCHCOM | SEC2-A
+-- GEOGRAPHIC SOCIO-EPISTEMIC COUPLING
+--
+-- Period: 2000-2025
+--
+-- Primary:
+--   Article-only
+--   2-10 authors
+--   One country vs two countries
+--   >= 30 papers per group
+--   Within subfield x year x team-size category
+--
+-- Inputs:
+--   schcom.sec2_cells
+--   schcom.sec2_overlap
+--
+-- Outputs:
+--   schcom.sec2a_geo_contrasts
+--   schcom.sec2a_geo_fixed_support
+--   schcom.sec2a_geo_support_diagnostics
+--   schcom.sec2a_geo_fixed_support_summary
+--
+-- No paper-level or reference-edge scans.
+-- ============================================================
+
+DECLARE MIN_GROUP_N INT64 DEFAULT 30;
+
+-- ============================================================
+-- 0. Validate input uniqueness and outcome bounds
+-- ============================================================
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM (
+    SELECT
+      universe,
+      pub_year,
+      subfield_id,
+      team_category,
+      country_category,
+      doc_type,
+      COUNT(*) AS n
+    FROM `aiwriting-488923.schcom.sec2_cells`
+    GROUP BY 1,2,3,4,5,6
+    HAVING n > 1
+  )
+) AS 'Duplicate SEC2 analytical cell keys';
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM `aiwriting-488923.schcom.sec2_cells`
+  WHERE n_papers <= 0
+     OR mean_richness_10 IS NULL
+     OR mean_richness_10 < 1 - 1e-8
+     OR mean_richness_10 > 10 + 1e-8
+) AS 'Invalid SEC2 outcome values';
+
+-- ============================================================
+-- 1. Construct paired country contrasts
+--
+-- The support threshold is applied separately
+-- to ARTICLE counts, not pooled article/review counts.
+--
+-- Preserve group sizes and variances for diagnostics.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec2a_geo_contrasts`
+CLUSTER BY universe, subfield_id, team_category
+AS
+
+WITH article_cells AS (
+
+  SELECT
+    universe,
+    pub_year,
+    field_id,
+    subfield_id,
+    team_category,
+    country_category,
+
+    n_papers,
+    mean_richness_10,
+    variance_richness_10,
+
+    sum_richness_10,
+    sumsq_richness_10,
+
+    mean_authors,
+    mean_countries,
+    mean_valid_field_refs
+
+  FROM `aiwriting-488923.schcom.sec2_cells`
+
+  WHERE doc_type = 'article'
+    AND team_category IN (
+      '02_Small',
+      '03_Medium',
+      '04_Large',
+      '05_VeryLarge'
+    )
+    AND country_category IN (
+      '01_OneCountry',
+      '02_TwoCountries'
+    )
+),
+
+wide AS (
+
+  SELECT
+    universe,
+    pub_year,
+    ANY_VALUE(field_id) AS field_id,
+    subfield_id,
+    team_category,
+
+    SUM(IF(
+      country_category = '01_OneCountry',
+      n_papers, 0
+    )) AS n_one,
+
+    SUM(IF(
+      country_category = '02_TwoCountries',
+      n_papers, 0
+    )) AS n_two,
+
+    MAX(IF(
+      country_category = '01_OneCountry',
+      mean_richness_10, NULL
+    )) AS mean_one,
+
+    MAX(IF(
+      country_category = '02_TwoCountries',
+      mean_richness_10, NULL
+    )) AS mean_two,
+
+    MAX(IF(
+      country_category = '01_OneCountry',
+      variance_richness_10, NULL
+    )) AS var_one,
+
+    MAX(IF(
+      country_category = '02_TwoCountries',
+      variance_richness_10, NULL
+    )) AS var_two,
+
+    MAX(IF(
+      country_category = '01_OneCountry',
+      mean_authors, NULL
+    )) AS mean_authors_one,
+
+    MAX(IF(
+      country_category = '02_TwoCountries',
+      mean_authors, NULL
+    )) AS mean_authors_two,
+
+    MAX(IF(
+      country_category = '01_OneCountry',
+      mean_valid_field_refs, NULL
+    )) AS mean_refs_one,
+
+    MAX(IF(
+      country_category = '02_TwoCountries',
+      mean_valid_field_refs, NULL
+    )) AS mean_refs_two
+
+  FROM article_cells
+
+  GROUP BY
+    universe,
+    pub_year,
+    subfield_id,
+    team_category
+)
+
+SELECT
+  *,
+
+  n_one >= MIN_GROUP_N
+    AND n_two >= MIN_GROUP_N
+    AS supported,
+
+  IF(
+    n_one >= MIN_GROUP_N
+    AND n_two >= MIN_GROUP_N,
+    mean_two - mean_one,
+    NULL
+  ) AS delta_richness_10,
+
+  IF(
+    n_one >= MIN_GROUP_N
+    AND n_two >= MIN_GROUP_N,
+    SQRT(
+      SAFE_DIVIDE(var_one, n_one)
+      + SAFE_DIVIDE(var_two, n_two)
+    ),
+    NULL
+  ) AS descriptive_standard_error
+
+FROM wide;
+
+-- ============================================================
+-- 2. Validate paired contrasts
+-- ============================================================
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM `aiwriting-488923.schcom.sec2a_geo_contrasts`
+  WHERE supported
+    AND (
+      delta_richness_10 IS NULL
+      OR ABS(delta_richness_10) > 9 + 1e-8
+      OR descriptive_standard_error IS NULL
+    )
+) AS 'Invalid supported geographic contrasts';
+
+-- ============================================================
+-- 3. Identify fixed 26-year support
+--
+-- A subfield x team-size stratum must be supported
+-- in all 26 publication years.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec2a_geo_fixed_support`
+AS
+
+WITH support AS (
+
+  SELECT
+    universe,
+    subfield_id,
+    team_category,
+
+    COUNTIF(supported) AS n_supported_years,
+
+    MIN(IF(supported, pub_year, NULL))
+      AS first_supported_year,
+
+    MAX(IF(supported, pub_year, NULL))
+      AS last_supported_year,
+
+    SUM(IF(supported, n_one + n_two, 0))
+      AS papers_in_supported_years
+
+  FROM `aiwriting-488923.schcom.sec2a_geo_contrasts`
+
+  GROUP BY
+    universe,
+    subfield_id,
+    team_category
+)
+
+SELECT
+  *,
+  n_supported_years = 26 AS fixed_support_26
+FROM support;
+
+-- ============================================================
+-- 4. Annual support diagnostics
+--
+-- Report:
+--   supported strata
+--   represented subfields
+--   papers retained
+--   team-specific support
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec2a_geo_support_diagnostics`
+AS
+
+SELECT
+  universe,
+  pub_year,
+  team_category,
+
+  COUNT(*) AS n_strata,
+
+  COUNTIF(supported) AS n_supported_strata,
+
+  COUNT(DISTINCT IF(
+    supported, subfield_id, NULL
+  )) AS n_supported_subfields,
+
+  SUM(n_one + n_two)
+    AS n_papers_in_comparison_groups,
+
+  SUM(IF(
+    supported,
+    n_one + n_two,
+    0
+  )) AS n_papers_supported,
+
+  ROUND(
+    100 * SAFE_DIVIDE(
+      COUNTIF(supported),
+      COUNT(*)
+    ),
+    2
+  ) AS pct_strata_supported,
+
+  ROUND(
+    100 * SAFE_DIVIDE(
+      SUM(IF(supported, n_one + n_two, 0)),
+      SUM(n_one + n_two)
+    ),
+    2
+  ) AS pct_papers_supported,
+
+  AVG(IF(
+    supported,
+    delta_richness_10,
+    NULL
+  )) AS unweighted_mean_delta,
+
+  SAFE_DIVIDE(
+    SUM(IF(
+      supported,
+      delta_richness_10 * (n_one + n_two),
+      0
+    )),
+    SUM(IF(
+      supported,
+      n_one + n_two,
+      0
+    ))
+  ) AS paper_weighted_mean_delta
+
+FROM `aiwriting-488923.schcom.sec2a_geo_contrasts`
+
+GROUP BY
+  universe,
+  pub_year,
+  team_category;
+
+-- ============================================================
+-- 5. Fixed-support summary
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec2a_geo_fixed_support_summary`
+AS
+
+SELECT
+  universe,
+  team_category,
+
+  COUNT(*) AS n_total_strata,
+
+  COUNTIF(fixed_support_26)
+    AS n_fixed26_strata,
+
+  COUNT(DISTINCT IF(
+    fixed_support_26,
+    subfield_id,
+    NULL
+  )) AS n_fixed26_subfields,
+
+  ROUND(
+    100 * SAFE_DIVIDE(
+      COUNTIF(fixed_support_26),
+      COUNT(*)
+    ),
+    2
+  ) AS pct_fixed26_strata,
+
+  SUM(IF(
+    fixed_support_26,
+    papers_in_supported_years,
+    0
+  )) AS papers_fixed26
+
+FROM `aiwriting-488923.schcom.sec2a_geo_fixed_support`
+
+GROUP BY
+  universe,
+  team_category;
+
+-- ============================================================
+-- 6. Display diagnostics
+-- ============================================================
+
+SELECT *
+FROM `aiwriting-488923.schcom.sec2a_geo_fixed_support_summary`
+ORDER BY universe, team_category;
+
+SELECT *
+FROM `aiwriting-488923.schcom.sec2a_geo_support_diagnostics`
+WHERE universe = 'CWTS_Core'
+  AND pub_year IN (2000, 2010, 2020, 2025)
+ORDER BY pub_year, team_category;
+
+
+
+-- ============================================================
+-- SCHCOM | SEC2-A2
+-- EXACT AUTHOR-COUNT GEOGRAPHIC COUPLING
+--
+-- Period: 2000-2025
+--
+-- Primary:
+--   Journal articles only
+--   2-10 authors
+--   One country versus two countries
+--   Country coverage >= 80%
+--   >= 10 valid cited-field references
+--
+-- Specifications:
+--   A. Subfield-year-exact author count
+--   B. Topic-year-exact author count
+--
+-- Outputs:
+--   sec2a2_author_cells
+--   sec2a2_subfield_contrasts
+--   sec2a2_topic_contrasts
+--   sec2a2_support_diagnostics
+--
+-- No reference-edge scans.
+-- ============================================================
+
+DECLARE MIN_SUBFIELD_N INT64 DEFAULT 30;
+DECLARE MIN_TOPIC_N INT64 DEFAULT 20;
+
+-- ============================================================
+-- 0. Build eligible population once
+-- ============================================================
+
+CREATE TEMP TABLE eligible AS
+
+SELECT
+    work_id,
+    pub_year,
+    field_id,
+    subfield_id,
+    topic_id,
+    doc_type,
+
+    is_cwts_core,
+    in_fixed26,
+
+    authors_count,
+    countries_distinct_count,
+    country_authorship_coverage,
+
+    richness_10,
+    richness_5,
+    richness_20,
+
+    n_valid_field_refs
+
+FROM `aiwriting-488923.schcom.sec_paper_measures`
+
+WHERE pub_year BETWEEN 2000 AND 2025
+  AND doc_type = 'article'
+  AND eligible_sec_coverage80 = TRUE
+  AND authors_count BETWEEN 2 AND 10
+  AND countries_distinct_count IN (1, 2)
+  AND subfield_id IS NOT NULL
+  AND richness_10 IS NOT NULL;
+
+-- ============================================================
+-- 1. Expand three nested journal universes
+--
+-- Each paper appears once in All, and additionally
+-- in Core and Fixed26 where applicable.
+-- ============================================================
+
+CREATE TEMP TABLE expanded AS
+
+SELECT
+    universe,
+    e.*
+
+FROM eligible e,
+UNNEST(
+    ARRAY_CONCAT(
+        ['All'],
+
+        IF(
+            is_cwts_core,
+            ['CWTS_Core'],
+            ARRAY<STRING>[]
+        ),
+
+        IF(
+            is_cwts_core AND in_fixed26,
+            ['CWTS_Core_Fixed26'],
+            ARRAY<STRING>[]
+        )
+    )
+) AS universe;
+
+-- ============================================================
+-- 2. Validate expanded population
+-- ============================================================
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM expanded
+  WHERE authors_count NOT BETWEEN 2 AND 10
+     OR countries_distinct_count NOT IN (1, 2)
+     OR richness_10 < 1 - 1e-8
+     OR richness_10 > 10 + 1e-8
+) AS 'Invalid exact-author analytical population';
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM (
+    SELECT universe, work_id, COUNT(*) AS n
+    FROM expanded
+    GROUP BY universe, work_id
+    HAVING n > 1
+  )
+) AS 'Duplicate papers within a journal universe';
+
+-- ============================================================
+-- 3. Construct exact-author-count analytical cells
+--
+-- One row per:
+--   universe x year x subfield x topic
+--   x exact author count x country count
+--
+-- The topic dimension is retained so both primary
+-- and topic-adjusted contrasts can be constructed
+-- without another paper-level scan.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec2a2_author_cells`
+
+PARTITION BY RANGE_BUCKET(
+    pub_year,
+    GENERATE_ARRAY(2000, 2027, 1)
+)
+
+CLUSTER BY universe, subfield_id, topic_id
+
+AS
+
+SELECT
+    universe,
+    pub_year,
+    field_id,
+    subfield_id,
+    topic_id,
+    authors_count,
+    countries_distinct_count,
+
+    COUNT(*) AS n_papers,
+
+    AVG(richness_10) AS mean_richness_10,
+
+    VAR_SAMP(richness_10) AS variance_richness_10,
+
+    SUM(richness_10) AS sum_richness_10,
+
+    SUM(POW(richness_10, 2)) AS sumsq_richness_10,
+
+    AVG(richness_5) AS mean_richness_5,
+
+    COUNTIF(richness_20 IS NOT NULL)
+        AS n_richness_20,
+
+    AVG(richness_20) AS mean_richness_20,
+
+    AVG(n_valid_field_refs)
+        AS mean_valid_field_refs
+
+FROM expanded
+
+GROUP BY
+    universe,
+    pub_year,
+    field_id,
+    subfield_id,
+    topic_id,
+    authors_count,
+    countries_distinct_count;
+
+-- ============================================================
+-- 4. Primary: subfield-year-author contrasts
+--
+-- Pool across topics within the same subfield.
+-- Reconstruct means from sums, not averages of means.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec2a2_subfield_contrasts`
+
+PARTITION BY RANGE_BUCKET(
+    pub_year,
+    GENERATE_ARRAY(2000, 2027, 1)
+)
+
+CLUSTER BY universe, subfield_id
+
+AS
+
+WITH pooled AS (
+
+    SELECT
+        universe,
+        pub_year,
+        subfield_id,
+        authors_count,
+        countries_distinct_count,
+
+        SUM(n_papers) AS n_papers,
+        SUM(sum_richness_10) AS sum_richness_10,
+        SUM(sumsq_richness_10) AS sumsq_richness_10
+
+    FROM
+    `aiwriting-488923.schcom.sec2a2_author_cells`
+
+    GROUP BY
+        universe,
+        pub_year,
+        subfield_id,
+        authors_count,
+        countries_distinct_count
+
+),
+
+wide AS (
+
+    SELECT
+        universe,
+        pub_year,
+        subfield_id,
+        authors_count,
+
+        SUM(IF(
+            countries_distinct_count = 1,
+            n_papers, 0
+        )) AS n_one,
+
+        SUM(IF(
+            countries_distinct_count = 2,
+            n_papers, 0
+        )) AS n_two,
+
+        SUM(IF(
+            countries_distinct_count = 1,
+            sum_richness_10, 0
+        )) AS sum_one,
+
+        SUM(IF(
+            countries_distinct_count = 2,
+            sum_richness_10, 0
+        )) AS sum_two,
+
+        SUM(IF(
+            countries_distinct_count = 1,
+            sumsq_richness_10, 0
+        )) AS sumsq_one,
+
+        SUM(IF(
+            countries_distinct_count = 2,
+            sumsq_richness_10, 0
+        )) AS sumsq_two
+
+    FROM pooled
+
+    GROUP BY
+        universe,
+        pub_year,
+        subfield_id,
+        authors_count
+
+)
+
+SELECT
+    *,
+
+    n_one >= MIN_SUBFIELD_N
+      AND n_two >= MIN_SUBFIELD_N
+      AS supported,
+
+    IF(
+        n_one >= MIN_SUBFIELD_N
+        AND n_two >= MIN_SUBFIELD_N,
+        SAFE_DIVIDE(sum_two, n_two)
+          - SAFE_DIVIDE(sum_one, n_one),
+        NULL
+    ) AS delta_richness_10
+
+FROM wide;
+
+-- ============================================================
+-- 5. Topic-year-author contrasts
+--
+-- This is a narrower research-specialty comparison.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec2a2_topic_contrasts`
+
+PARTITION BY RANGE_BUCKET(
+    pub_year,
+    GENERATE_ARRAY(2000, 2027, 1)
+)
+
+CLUSTER BY universe, subfield_id, topic_id
+
+AS
+
+WITH wide AS (
+
+    SELECT
+        universe,
+        pub_year,
+        subfield_id,
+        topic_id,
+        authors_count,
+
+        SUM(IF(
+            countries_distinct_count = 1,
+            n_papers, 0
+        )) AS n_one,
+
+        SUM(IF(
+            countries_distinct_count = 2,
+            n_papers, 0
+        )) AS n_two,
+
+        SUM(IF(
+            countries_distinct_count = 1,
+            sum_richness_10, 0
+        )) AS sum_one,
+
+        SUM(IF(
+            countries_distinct_count = 2,
+            sum_richness_10, 0
+        )) AS sum_two
+
+    FROM
+    `aiwriting-488923.schcom.sec2a2_author_cells`
+
+    WHERE topic_id IS NOT NULL
+
+    GROUP BY
+        universe,
+        pub_year,
+        subfield_id,
+        topic_id,
+        authors_count
+
+)
+
+SELECT
+    *,
+
+    n_one >= MIN_TOPIC_N
+      AND n_two >= MIN_TOPIC_N
+      AS supported,
+
+    IF(
+        n_one >= MIN_TOPIC_N
+        AND n_two >= MIN_TOPIC_N,
+        SAFE_DIVIDE(sum_two, n_two)
+          - SAFE_DIVIDE(sum_one, n_one),
+        NULL
+    ) AS delta_richness_10
+
+FROM wide;
+
+-- ============================================================
+-- 6. Support diagnostics
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec2a2_support_diagnostics`
+AS
+
+SELECT
+    'Subfield' AS comparison_level,
+    universe,
+    pub_year,
+    authors_count,
+
+    COUNT(*) AS n_strata,
+
+    COUNTIF(supported) AS n_supported,
+
+    COUNT(DISTINCT IF(
+        supported, subfield_id, NULL
+    )) AS n_supported_subfields,
+
+    SUM(n_one + n_two) AS papers_in_strata,
+
+    SUM(IF(
+        supported, n_one + n_two, 0
+    )) AS papers_supported,
+
+    ROUND(
+        100 * SAFE_DIVIDE(
+            SUM(IF(
+                supported, n_one + n_two, 0
+            )),
+            SUM(n_one + n_two)
+        ),
+        2
+    ) AS pct_papers_supported
+
+FROM
+`aiwriting-488923.schcom.sec2a2_subfield_contrasts`
+
+GROUP BY
+    universe, pub_year, authors_count
+
+UNION ALL
+
+SELECT
+    'Topic' AS comparison_level,
+    universe,
+    pub_year,
+    authors_count,
+
+    COUNT(*) AS n_strata,
+
+    COUNTIF(supported) AS n_supported,
+
+    COUNT(DISTINCT IF(
+        supported, subfield_id, NULL
+    )) AS n_supported_subfields,
+
+    SUM(n_one + n_two) AS papers_in_strata,
+
+    SUM(IF(
+        supported, n_one + n_two, 0
+    )) AS papers_supported,
+
+    ROUND(
+        100 * SAFE_DIVIDE(
+            SUM(IF(
+                supported, n_one + n_two, 0
+            )),
+            SUM(n_one + n_two)
+        ),
+        2
+    ) AS pct_papers_supported
+
+FROM
+`aiwriting-488923.schcom.sec2a2_topic_contrasts`
+
+GROUP BY
+    universe, pub_year, authors_count;
+
+-- ============================================================
+-- 7. Final validation
+-- ============================================================
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM `aiwriting-488923.schcom.sec2a2_subfield_contrasts`
+  WHERE supported
+    AND (
+      delta_richness_10 IS NULL
+      OR ABS(delta_richness_10) > 9 + 1e-8
+    )
+) AS 'Invalid subfield geographic contrast';
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM `aiwriting-488923.schcom.sec2a2_topic_contrasts`
+  WHERE supported
+    AND (
+      delta_richness_10 IS NULL
+      OR ABS(delta_richness_10) > 9 + 1e-8
+    )
+) AS 'Invalid topic geographic contrast';
+
+-- ============================================================
+-- 8. Display diagnostics
+-- ============================================================
+
+SELECT
+    comparison_level,
+    universe,
+    pub_year,
+
+    SUM(n_strata) AS n_strata,
+    SUM(n_supported) AS n_supported,
+
+    SUM(papers_in_strata) AS papers_in_strata,
+    SUM(papers_supported) AS papers_supported,
+
+    ROUND(
+        100 * SAFE_DIVIDE(
+            SUM(papers_supported),
+            SUM(papers_in_strata)
+        ),
+        2
+    ) AS pct_papers_supported
+
+FROM
+`aiwriting-488923.schcom.sec2a2_support_diagnostics`
+
+WHERE universe = 'CWTS_Core'
+  AND pub_year IN (2000, 2010, 2020, 2025)
+
+GROUP BY
+    comparison_level, universe, pub_year
+
+ORDER BY
+    comparison_level, pub_year;
+
+
+
+-- ============================================================
+-- SCHCOM | SEC4 STAGE 1
+-- EXACT OBSERVED SOCIO-EPISTEMIC DECOMPOSITION
+--
+-- Study period: 2000-2025
+-- OpenAlex snapshot: September 6, 2026
+--
+-- Information-theoretic identity:
+--
+-- I(G;P) = I(G;S) + I(G;P|S)
+--
+-- G = cited field
+-- P = citing paper
+-- S = social configuration
+--
+-- Universes:
+--   All
+--   CWTS_Core
+--   CWTS_Core_Fixed26
+--
+-- Social partitions:
+--   Team
+--   Geography
+--   Joint
+--
+-- Metadata populations:
+--   Full
+--   HighQuality
+--
+-- Outputs:
+--   sec4_observed_decomposition
+--   sec4_observed_annual
+--   sec4_validation
+--   sec4_kci_reconciliation
+--
+-- Uses existing materialized SCHCOM tables.
+-- No OpenAlex Works scan.
+-- No original reference-edge scan.
+-- ============================================================
+
+DECLARE TOL FLOAT64 DEFAULT 1e-8;
+
+-- ============================================================
+-- 0. VERIFY INPUT KEYS
+-- ============================================================
+
+ASSERT (
+  SELECT COUNT(*) = COUNT(DISTINCT work_id)
+  FROM `aiwriting-488923.schcom.paper_metrics`
+) AS 'Duplicate work_id in paper_metrics';
+
+ASSERT (
+  SELECT COUNT(*) = COUNT(DISTINCT source_id)
+  FROM `aiwriting-488923.schcom.source_panel`
+) AS 'Duplicate source_id in source_panel';
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM (
+    SELECT work_id, cited_field_id, COUNT(*) AS n
+    FROM `aiwriting-488923.schcom.paper_cited_field_counts`
+    GROUP BY work_id, cited_field_id
+    HAVING n > 1
+  )
+) AS 'Duplicate paper-field keys';
+
+-- ============================================================
+-- 1. PAPER-LEVEL SOCIAL CONFIGURATION
+--
+-- Full:
+--   All reference-eligible papers.
+--
+-- HighQuality:
+--   Non-truncated authorship,
+--   >= 80% country-authorship coverage.
+--
+-- Missing social information is retained as Unknown
+-- in the Full population.
+-- ============================================================
+
+CREATE TEMP TABLE sec4_papers AS
+
+SELECT
+    p.work_id,
+    p.pub_year,
+    p.subfield_id,
+    p.source_id,
+
+    p.is_cwts_core,
+    COALESCE(sp.in_panel_26, FALSE) AS in_fixed26,
+
+    p.n_valid_field_refs,
+
+    p.authors_count,
+    p.countries_distinct_count,
+    p.country_authorship_coverage,
+    p.authorships_truncated,
+
+    CASE
+      WHEN p.authors_count IS NULL
+        OR p.authors_count < 1
+        OR COALESCE(p.authorships_truncated, FALSE)
+          THEN 'Unknown'
+      WHEN p.authors_count = 1 THEN '01_Solo'
+      WHEN p.authors_count BETWEEN 2 AND 3 THEN '02_Small'
+      WHEN p.authors_count BETWEEN 4 AND 6 THEN '03_Medium'
+      WHEN p.authors_count BETWEEN 7 AND 10 THEN '04_Large'
+      WHEN p.authors_count BETWEEN 11 AND 30 THEN '05_VeryLarge'
+      ELSE '06_Hyper'
+    END AS team_group,
+
+    CASE
+      WHEN p.countries_distinct_count IS NULL
+        OR p.countries_distinct_count < 1
+        OR COALESCE(p.country_authorship_coverage, 0) <= 0
+          THEN 'Unknown'
+      WHEN p.countries_distinct_count = 1
+          THEN '01_OneCountry'
+      WHEN p.countries_distinct_count = 2
+          THEN '02_TwoCountries'
+      ELSE '03_ThreePlus'
+    END AS geography_group,
+
+    (
+      p.authors_count >= 1
+      AND COALESCE(p.authorships_truncated, FALSE) = FALSE
+      AND p.countries_distinct_count >= 1
+      AND p.country_authorship_coverage >= 0.8
+    ) AS high_quality_social
+
+FROM `aiwriting-488923.schcom.paper_metrics` p
+
+LEFT JOIN `aiwriting-488923.schcom.source_panel` sp
+  ON p.source_id = sp.source_id
+
+WHERE p.pub_year BETWEEN 2000 AND 2025
+  AND p.subfield_id IS NOT NULL
+  AND p.n_valid_field_refs > 0;
+
+-- ============================================================
+-- 2. VERIFY PAPER-FIELD REFERENCE MARGINS
+--
+-- This is an exact consistency check.
+-- ============================================================
+
+CREATE TEMP TABLE sec4_field_margins AS
+
+SELECT
+    work_id,
+    SUM(n_refs) AS field_refs
+FROM `aiwriting-488923.schcom.paper_cited_field_counts`
+GROUP BY work_id;
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM sec4_papers p
+  LEFT JOIN sec4_field_margins f USING (work_id)
+  WHERE p.n_valid_field_refs != COALESCE(f.field_refs, 0)
+) AS 'Reference margins inconsistent with paper_metrics';
+
+-- ============================================================
+-- 3. CALCULATE PAPER ENTROPY INDEPENDENTLY
+--
+-- H(G|P=p) = -SUM_g p(g|p) LN p(g|p)
+--
+-- This avoids relying on stored field_entropy.
+-- ============================================================
+
+CREATE TEMP TABLE sec4_paper_entropy AS
+
+SELECT
+    f.work_id,
+
+    SUM(f.n_refs) AS n_refs,
+
+    -SUM(
+      SAFE_DIVIDE(f.n_refs, m.field_refs)
+      *
+      LN(
+        SAFE_DIVIDE(f.n_refs, m.field_refs)
+      )
+    ) AS paper_entropy
+
+FROM `aiwriting-488923.schcom.paper_cited_field_counts` f
+
+JOIN sec4_field_margins m
+USING (work_id)
+
+JOIN sec4_papers p
+USING (work_id)
+
+WHERE f.n_refs > 0
+
+GROUP BY f.work_id;
+
+-- ============================================================
+-- 4. EXPAND JOURNAL UNIVERSES AND METADATA POPULATIONS
+-- ============================================================
+
+CREATE TEMP TABLE sec4_population AS
+
+WITH expanded_universes AS (
+
+  SELECT
+      universe,
+      p.*,
+      e.paper_entropy
+
+  FROM sec4_papers p
+
+  JOIN sec4_paper_entropy e
+  USING (work_id),
+
+  UNNEST(
+    ARRAY_CONCAT(
+      ['All'],
+
+      IF(
+        is_cwts_core,
+        ['CWTS_Core'],
+        ARRAY<STRING>[]
+      ),
+
+      IF(
+        is_cwts_core AND in_fixed26,
+        ['CWTS_Core_Fixed26'],
+        ARRAY<STRING>[]
+      )
+    )
+  ) AS universe
+
+)
+
+SELECT
+    *,
+    'Full' AS metadata_population
+FROM expanded_universes
+
+UNION ALL
+
+SELECT
+    *,
+    'HighQuality' AS metadata_population
+FROM expanded_universes
+WHERE high_quality_social;
+
+-- ============================================================
+-- 5. EXPAND SOCIAL DIMENSIONS
+-- ============================================================
+
+CREATE TEMP TABLE sec4_social AS
+
+SELECT
+    p.universe,
+    p.metadata_population,
+    p.pub_year,
+    p.subfield_id,
+    p.work_id,
+    p.n_valid_field_refs,
+    p.paper_entropy,
+
+    d.dimension,
+    d.social_group
+
+FROM sec4_population p,
+
+UNNEST([
+  STRUCT(
+    'Team' AS dimension,
+    p.team_group AS social_group
+  ),
+
+  STRUCT(
+    'Geography' AS dimension,
+    p.geography_group AS social_group
+  ),
+
+  STRUCT(
+    'Joint' AS dimension,
+    CONCAT(
+      p.team_group,
+      '__',
+      p.geography_group
+    ) AS social_group
+  )
+]) AS d;
+
+-- ============================================================
+-- 6. GROUP REFERENCE TOTALS
+-- ============================================================
+
+CREATE TEMP TABLE sec4_group_totals AS
+
+SELECT
+    universe,
+    metadata_population,
+    pub_year,
+    subfield_id,
+    dimension,
+    social_group,
+
+    COUNT(*) AS n_papers,
+
+    SUM(n_valid_field_refs) AS n_references,
+
+    SUM(
+      n_valid_field_refs * paper_entropy
+    ) AS weighted_paper_entropy_sum
+
+FROM sec4_social
+
+GROUP BY
+    universe,
+    metadata_population,
+    pub_year,
+    subfield_id,
+    dimension,
+    social_group;
+
+-- ============================================================
+-- 7. GROUP x CITED-FIELD COUNTS
+--
+-- Aggregate reference distributions by social group.
+-- ============================================================
+
+CREATE TEMP TABLE sec4_group_fields AS
+
+SELECT
+    s.universe,
+    s.metadata_population,
+    s.pub_year,
+    s.subfield_id,
+    s.dimension,
+    s.social_group,
+
+    f.cited_field_id,
+
+    SUM(f.n_refs) AS n_references
+
+FROM sec4_social s
+
+JOIN
+`aiwriting-488923.schcom.paper_cited_field_counts` f
+USING (work_id)
+
+GROUP BY
+    s.universe,
+    s.metadata_population,
+    s.pub_year,
+    s.subfield_id,
+    s.dimension,
+    s.social_group,
+    f.cited_field_id;
+
+-- ============================================================
+-- 8. ENTROPY OF EACH SOCIAL GROUP
+-- ============================================================
+
+CREATE TEMP TABLE sec4_group_entropy AS
+
+WITH probabilities AS (
+
+  SELECT
+      f.universe,
+      f.metadata_population,
+      f.pub_year,
+      f.subfield_id,
+      f.dimension,
+      f.social_group,
+
+      SAFE_DIVIDE(
+        f.n_references,
+        t.n_references
+      ) AS p_field
+
+  FROM sec4_group_fields f
+
+  JOIN sec4_group_totals t
+  USING (
+    universe,
+    metadata_population,
+    pub_year,
+    subfield_id,
+    dimension,
+    social_group
+  )
+)
+
+SELECT
+    universe,
+    metadata_population,
+    pub_year,
+    subfield_id,
+    dimension,
+    social_group,
+
+    -SUM(
+      p_field * LN(p_field)
+    ) AS group_entropy
+
+FROM probabilities
+
+GROUP BY
+    universe,
+    metadata_population,
+    pub_year,
+    subfield_id,
+    dimension,
+    social_group;
+
+-- ============================================================
+-- 9. COLLECTIVE FIELD ENTROPY
+-- ============================================================
+
+CREATE TEMP TABLE sec4_collective_entropy AS
+
+WITH pooled AS (
+
+  SELECT
+      universe,
+      metadata_population,
+      pub_year,
+      subfield_id,
+      dimension,
+      cited_field_id,
+
+      SUM(n_references) AS field_refs
+
+  FROM sec4_group_fields
+
+  GROUP BY
+      universe,
+      metadata_population,
+      pub_year,
+      subfield_id,
+      dimension,
+      cited_field_id
+
+),
+
+probabilities AS (
+
+  SELECT
+      *,
+
+      SAFE_DIVIDE(
+        field_refs,
+        SUM(field_refs) OVER (
+          PARTITION BY
+            universe,
+            metadata_population,
+            pub_year,
+            subfield_id,
+            dimension
+        )
+      ) AS p_field
+
+  FROM pooled
+
+)
+
+SELECT
+    universe,
+    metadata_population,
+    pub_year,
+    subfield_id,
+    dimension,
+
+    -SUM(
+      p_field * LN(p_field)
+    ) AS collective_entropy
+
+FROM probabilities
+
+GROUP BY
+    universe,
+    metadata_population,
+    pub_year,
+    subfield_id,
+    dimension;
+
+-- ============================================================
+-- 10. EXACT OBSERVED DECOMPOSITION
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec4_observed_decomposition`
+
+PARTITION BY RANGE_BUCKET(
+    pub_year,
+    GENERATE_ARRAY(2000, 2027, 1)
+)
+
+CLUSTER BY universe, subfield_id, dimension
+
+AS
+
+WITH group_components AS (
+
+  SELECT
+      t.*,
+      h.group_entropy,
+
+      SUM(t.n_references) OVER (
+        PARTITION BY
+          universe,
+          metadata_population,
+          pub_year,
+          subfield_id,
+          dimension
+      ) AS cell_total_refs
+
+  FROM sec4_group_totals t
+
+  JOIN sec4_group_entropy h
+  USING (
+    universe,
+    metadata_population,
+    pub_year,
+    subfield_id,
+    dimension,
+    social_group
+  )
+
+),
+
+cell_summary AS (
+
+  SELECT
+      universe,
+      metadata_population,
+      pub_year,
+      subfield_id,
+      dimension,
+
+      SUM(n_papers) AS n_papers,
+
+      SUM(n_references) AS n_references,
+
+      COUNT(*) AS n_social_groups,
+
+      SAFE_DIVIDE(
+        SUM(
+          n_references * group_entropy
+        ),
+        MAX(cell_total_refs)
+      ) AS conditional_group_entropy,
+
+      SAFE_DIVIDE(
+        SUM(weighted_paper_entropy_sum),
+        MAX(cell_total_refs)
+      ) AS conditional_paper_entropy
+
+  FROM group_components
+
+  GROUP BY
+      universe,
+      metadata_population,
+      pub_year,
+      subfield_id,
+      dimension
+
+),
+
+components AS (
+
+  SELECT
+      c.*,
+      h.collective_entropy,
+
+      h.collective_entropy
+        - c.conditional_group_entropy
+        AS between_kci,
+
+      c.conditional_group_entropy
+        - c.conditional_paper_entropy
+        AS within_kci,
+
+      h.collective_entropy
+        - c.conditional_paper_entropy
+        AS total_kci
+
+  FROM cell_summary c
+
+  JOIN sec4_collective_entropy h
+  USING (
+    universe,
+    metadata_population,
+    pub_year,
+    subfield_id,
+    dimension
+  )
+
+)
+
+SELECT
+    *,
+
+    SAFE_DIVIDE(
+      between_kci,
+      NULLIF(total_kci, 0)
+    ) AS between_share,
+
+    SAFE_DIVIDE(
+      within_kci,
+      NULLIF(total_kci, 0)
+    ) AS within_share,
+
+    total_kci - between_kci - within_kci
+      AS decomposition_error
+
+FROM components;
+
+-- ============================================================
+-- 11. EXACT INTERNAL VALIDATION
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec4_validation`
+AS
+
+WITH invariance AS (
+
+  SELECT
+      universe,
+      metadata_population,
+      pub_year,
+      subfield_id,
+
+      MAX(total_kci) - MIN(total_kci)
+        AS total_difference,
+
+      MAX(collective_entropy)
+        - MIN(collective_entropy)
+        AS entropy_difference,
+
+      MAX(n_references) - MIN(n_references)
+        AS reference_difference,
+
+      MAX(n_papers) - MIN(n_papers)
+        AS paper_difference
+
+  FROM
+  `aiwriting-488923.schcom.sec4_observed_decomposition`
+
+  GROUP BY
+      universe,
+      metadata_population,
+      pub_year,
+      subfield_id
+
+)
+
+SELECT
+    d.universe,
+    d.metadata_population,
+    d.dimension,
+
+    COUNT(*) AS n_cells,
+
+    MAX(ABS(d.decomposition_error))
+      AS max_decomposition_error,
+
+    MIN(d.between_kci) AS min_between_kci,
+
+    MIN(d.within_kci) AS min_within_kci,
+
+    MAX(ABS(i.total_difference))
+      AS max_total_dimension_difference,
+
+    MAX(ABS(i.entropy_difference))
+      AS max_entropy_dimension_difference,
+
+    MAX(ABS(i.reference_difference))
+      AS max_reference_dimension_difference,
+
+    MAX(ABS(i.paper_difference))
+      AS max_paper_dimension_difference
+
+FROM
+`aiwriting-488923.schcom.sec4_observed_decomposition` d
+
+JOIN invariance i
+USING (
+    universe,
+    metadata_population,
+    pub_year,
+    subfield_id
+)
+
+GROUP BY
+    d.universe,
+    d.metadata_population,
+    d.dimension;
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM `aiwriting-488923.schcom.sec4_validation`
+  WHERE max_decomposition_error > TOL
+     OR min_between_kci < -TOL
+     OR min_within_kci < -TOL
+     OR max_total_dimension_difference > TOL
+     OR max_entropy_dimension_difference > TOL
+     OR max_reference_dimension_difference != 0
+     OR max_paper_dimension_difference != 0
+) AS 'SEC4 internal validation failed';
+
+-- ============================================================
+-- 12. ANNUAL OBSERVED RESULTS
+--
+-- Apply n_papers >= 25.
+-- Equal-subfield aggregation.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec4_observed_annual`
+AS
+
+SELECT
+    universe,
+    metadata_population,
+    dimension,
+    pub_year,
+
+    COUNT(*) AS n_subfields,
+
+    AVG(total_kci) AS mean_total_kci,
+
+    AVG(between_kci) AS mean_between_kci,
+
+    AVG(within_kci) AS mean_within_kci,
+
+    SAFE_DIVIDE(
+      SUM(between_kci),
+      SUM(total_kci)
+    ) AS between_share,
+
+    SAFE_DIVIDE(
+      SUM(within_kci),
+      SUM(total_kci)
+    ) AS within_share,
+
+    SUM(n_papers) AS total_papers,
+
+    SUM(n_references) AS total_references
+
+FROM
+`aiwriting-488923.schcom.sec4_observed_decomposition`
+
+WHERE n_papers >= 25
+
+GROUP BY
+    universe,
+    metadata_population,
+    dimension,
+    pub_year;
+
+-- ============================================================
+-- 13. RECONCILE WITH EXISTING KCI
+--
+-- IMPORTANT:
+-- This comparison uses the existing exact-null table.
+-- It does not assume that all SEC4 cells belong to
+-- the original KCI eligible population.
+--
+-- Only cells present in BOTH analyses are compared.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec4_kci_reconciliation`
+AS
+
+WITH comparison AS (
+
+  SELECT
+      s.universe,
+      s.pub_year,
+      s.subfield_id,
+
+      s.total_kci AS sec4_observed_kci,
+
+      k.observed_kci AS original_observed_kci,
+
+      s.n_papers AS sec4_n_papers,
+
+      k.n_papers AS original_n_papers,
+
+      s.n_references AS sec4_n_references
+
+  FROM
+  `aiwriting-488923.schcom.sec4_observed_decomposition` s
+
+  JOIN
+  `aiwriting-488923.schcom.kci_exact_null` k
+
+    ON s.universe = k.universe
+   AND s.pub_year = k.pub_year
+   AND s.subfield_id = k.subfield_id
+
+  WHERE s.metadata_population = 'Full'
+    AND s.dimension = 'Team'
+    AND k.eligible_n25 = TRUE
+
+)
+
+SELECT
+    universe,
+
+    COUNT(*) AS cells_compared,
+
+    COUNTIF(
+      sec4_n_papers != original_n_papers
+    ) AS cells_with_paper_count_difference,
+
+    MAX(
+      ABS(
+        sec4_observed_kci
+        - original_observed_kci
+      )
+    ) AS maximum_absolute_kci_difference,
+
+    AVG(
+      ABS(
+        sec4_observed_kci
+        - original_observed_kci
+      )
+    ) AS mean_absolute_kci_difference
+
+FROM comparison
+
+GROUP BY universe;
+
+-- ============================================================
+-- 14. DISPLAY RESULTS
+-- ============================================================
+
+SELECT *
+FROM `aiwriting-488923.schcom.sec4_validation`
+ORDER BY universe, metadata_population, dimension;
+
+SELECT *
+FROM `aiwriting-488923.schcom.sec4_kci_reconciliation`
+ORDER BY universe;
+
+SELECT
+    universe,
+    metadata_population,
+    dimension,
+    pub_year,
+    n_subfields,
+
+    ROUND(mean_total_kci, 5) AS total_kci,
+    ROUND(mean_between_kci, 5) AS between_kci,
+    ROUND(mean_within_kci, 5) AS within_kci,
+
+    ROUND(100 * between_share, 2)
+      AS between_pct,
+
+    ROUND(100 * within_share, 2)
+      AS within_pct
+
+FROM
+`aiwriting-488923.schcom.sec4_observed_annual`
+
+WHERE universe = 'CWTS_Core'
+  AND pub_year IN (2000, 2010, 2020, 2025)
+
+ORDER BY
+    metadata_population,
+    dimension,
+    pub_year;
+
+
+
+-- ============================================================
+-- SCHCOM | SEC4 STAGE 2A
+-- FIXED-MARGIN NULL SUFFICIENT STATISTICS
+--
+-- Period: 2000-2025
+--
+-- Outputs:
+--   sec4_null_group_margins
+--   sec4_null_field_margins
+--
+-- No original OpenAlex Works scan.
+-- No original reference-edge scan.
+-- ============================================================
+
+-- ============================================================
+-- 1. Reconstruct paper membership
+-- ============================================================
+
+CREATE TEMP TABLE sec4_membership AS
+
+WITH base AS (
+
+  SELECT
+      p.work_id,
+      p.pub_year,
+      p.subfield_id,
+      p.source_id,
+      p.is_cwts_core,
+      COALESCE(sp.in_panel_26, FALSE) AS in_fixed26,
+      p.n_valid_field_refs AS n_refs,
+
+      CASE
+        WHEN p.authors_count IS NULL
+          OR p.authors_count < 1
+          OR COALESCE(p.authorships_truncated, FALSE)
+            THEN 'Unknown'
+        WHEN p.authors_count = 1 THEN '01_Solo'
+        WHEN p.authors_count BETWEEN 2 AND 3 THEN '02_Small'
+        WHEN p.authors_count BETWEEN 4 AND 6 THEN '03_Medium'
+        WHEN p.authors_count BETWEEN 7 AND 10 THEN '04_Large'
+        WHEN p.authors_count BETWEEN 11 AND 30 THEN '05_VeryLarge'
+        ELSE '06_Hyper'
+      END AS team_group,
+
+      CASE
+        WHEN p.countries_distinct_count IS NULL
+          OR p.countries_distinct_count < 1
+          OR COALESCE(p.country_authorship_coverage, 0) <= 0
+            THEN 'Unknown'
+        WHEN p.countries_distinct_count = 1
+          THEN '01_OneCountry'
+        WHEN p.countries_distinct_count = 2
+          THEN '02_TwoCountries'
+        ELSE '03_ThreePlus'
+      END AS geography_group,
+
+      (
+        p.authors_count >= 1
+        AND COALESCE(p.authorships_truncated, FALSE) = FALSE
+        AND p.countries_distinct_count >= 1
+        AND p.country_authorship_coverage >= 0.8
+      ) AS high_quality_social
+
+  FROM `aiwriting-488923.schcom.paper_metrics` p
+
+  LEFT JOIN `aiwriting-488923.schcom.source_panel` sp
+    ON p.source_id = sp.source_id
+
+  WHERE p.pub_year BETWEEN 2000 AND 2025
+    AND p.subfield_id IS NOT NULL
+    AND p.n_valid_field_refs > 0
+
+),
+
+universes AS (
+
+  SELECT
+      universe,
+      b.*
+
+  FROM base b,
+
+  UNNEST(
+    ARRAY_CONCAT(
+      ['All'],
+      IF(is_cwts_core, ['CWTS_Core'], ARRAY<STRING>[]),
+      IF(
+        is_cwts_core AND in_fixed26,
+        ['CWTS_Core_Fixed26'],
+        ARRAY<STRING>[]
+      )
+    )
+  ) AS universe
+
+),
+
+populations AS (
+
+  SELECT
+      *,
+      'Full' AS metadata_population
+  FROM universes
+
+  UNION ALL
+
+  SELECT
+      *,
+      'HighQuality' AS metadata_population
+  FROM universes
+  WHERE high_quality_social
+
+)
+
+SELECT
+    p.universe,
+    p.metadata_population,
+    p.pub_year,
+    p.subfield_id,
+    p.work_id,
+    p.n_refs,
+
+    d.dimension,
+    d.social_group
+
+FROM populations p,
+
+UNNEST([
+  STRUCT('Team' AS dimension, p.team_group AS social_group),
+  STRUCT('Geography' AS dimension, p.geography_group AS social_group),
+  STRUCT(
+    'Joint' AS dimension,
+    CONCAT(p.team_group, '__', p.geography_group)
+      AS social_group
+  )
+]) AS d;
+
+-- ============================================================
+-- 2. Social-group reference margins
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec4_null_group_margins`
+
+CLUSTER BY universe, subfield_id, dimension
+
+AS
+
+SELECT
+    universe,
+    metadata_population,
+    pub_year,
+    subfield_id,
+    dimension,
+    social_group,
+
+    COUNT(*) AS n_papers,
+
+    SUM(n_refs) AS group_refs
+
+FROM sec4_membership
+
+GROUP BY
+    universe,
+    metadata_population,
+    pub_year,
+    subfield_id,
+    dimension,
+    social_group;
+
+-- ============================================================
+-- 3. Collective cited-field margins
+--
+-- The same field margins apply to all social
+-- partitions within each metadata population.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec4_null_field_margins`
+
+CLUSTER BY universe, subfield_id
+
+AS
+
+SELECT
+    m.universe,
+    m.metadata_population,
+    m.pub_year,
+    m.subfield_id,
+
+    f.cited_field_id,
+
+    SUM(f.n_refs) AS field_refs
+
+FROM sec4_membership m
+
+JOIN
+`aiwriting-488923.schcom.paper_cited_field_counts` f
+USING (work_id)
+
+WHERE m.dimension = 'Team'
+
+GROUP BY
+    m.universe,
+    m.metadata_population,
+    m.pub_year,
+    m.subfield_id,
+    f.cited_field_id;
+
+-- ============================================================
+-- 4. Validate group and field margins
+-- ============================================================
+
+WITH group_totals AS (
+
+  SELECT
+      universe,
+      metadata_population,
+      pub_year,
+      subfield_id,
+      dimension,
+      SUM(group_refs) AS n_refs
+
+  FROM `aiwriting-488923.schcom.sec4_null_group_margins`
+
+  GROUP BY 1,2,3,4,5
+
+),
+
+field_totals AS (
+
+  SELECT
+      universe,
+      metadata_population,
+      pub_year,
+      subfield_id,
+      SUM(field_refs) AS n_refs
+
+  FROM `aiwriting-488923.schcom.sec4_null_field_margins`
+
+  GROUP BY 1,2,3,4
+
+)
+
+SELECT
+    g.universe,
+    g.metadata_population,
+    g.dimension,
+
+    COUNT(*) AS cells,
+
+    MAX(
+      ABS(g.n_refs - f.n_refs)
+    ) AS max_margin_difference
+
+FROM group_totals g
+
+JOIN field_totals f
+USING (
+    universe,
+    metadata_population,
+    pub_year,
+    subfield_id
+)
+
+GROUP BY 1,2,3
+
+ORDER BY 1,2,3;
+
+
+
+-- ================================================================
+-- SCHCOM | SEC4 STAGE 3A
+-- NULL-ADJUSTED SOCIO-EPISTEMIC DECOMPOSITION
+--
+-- Period: 2000-2025
+-- Snapshot: September 6, 2026
+--
+-- Population:
+--   Full metadata population only
+--
+-- Universes:
+--   All
+--   CWTS_Core
+--   CWTS_Core_Fixed26
+--
+-- Inputs:
+--   sec4_observed_decomposition
+--   sec4_expected_between
+--   kci_exact_null
+--
+-- Outputs:
+--   sec4_excess_decomposition
+--   sec4_incremental_geography
+--   sec4_excess_annual
+--   sec4_stage3_validation
+--
+-- No OpenAlex Works scan.
+-- No reference-edge scan.
+-- ================================================================
+
+DECLARE TOL FLOAT64 DEFAULT 1e-7;
+
+-- ================================================================
+-- 0. VERIFY INPUT UNIQUENESS
+-- ================================================================
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM (
+    SELECT
+      universe,
+      pub_year,
+      subfield_id,
+      dimension,
+      COUNT(*) AS n
+    FROM `aiwriting-488923.schcom.sec4_observed_decomposition`
+    WHERE metadata_population = 'Full'
+    GROUP BY 1,2,3,4
+    HAVING n > 1
+  )
+) AS 'Duplicate observed SEC4 cells';
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM (
+    SELECT
+      universe,
+      pub_year,
+      subfield_id,
+      dimension,
+      COUNT(*) AS n
+    FROM `aiwriting-488923.schcom.sec4_expected_between`
+    WHERE metadata_population = 'Full'
+    GROUP BY 1,2,3,4
+    HAVING n > 1
+  )
+) AS 'Duplicate expected SEC4 cells';
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM (
+    SELECT
+      universe,
+      pub_year,
+      subfield_id,
+      COUNT(*) AS n
+    FROM `aiwriting-488923.schcom.kci_exact_null`
+    GROUP BY 1,2,3
+    HAVING n > 1
+  )
+) AS 'Duplicate KCI null cells';
+
+-- ================================================================
+-- 1. BUILD EXACT MATCHED POPULATION
+--
+-- Only cells present in all required inputs.
+-- Apply original KCI n>=25 eligibility.
+--
+-- The total KCI null is taken from the independently
+-- validated exact KCI null model.
+-- ================================================================
+
+CREATE TEMP TABLE matched AS
+
+SELECT
+    o.universe,
+    o.pub_year,
+    o.subfield_id,
+    o.dimension,
+
+    o.n_papers,
+    o.n_references,
+    o.n_social_groups,
+
+    o.collective_entropy,
+
+    o.total_kci AS observed_total_kci,
+    o.between_kci AS observed_between_kci,
+    o.within_kci AS observed_within_kci,
+
+    e.expected_between_kci,
+
+    e.numerical_error_bound,
+
+    k.expected_random_kci AS expected_total_kci,
+
+    k.n_papers AS kci_n_papers,
+
+    k.observed_kci AS kci_observed_total
+
+FROM
+`aiwriting-488923.schcom.sec4_observed_decomposition` o
+
+JOIN
+`aiwriting-488923.schcom.sec4_expected_between` e
+
+  ON o.universe = e.universe
+ AND o.pub_year = e.pub_year
+ AND o.subfield_id = e.subfield_id
+ AND o.dimension = e.dimension
+ AND o.metadata_population = e.metadata_population
+
+JOIN
+`aiwriting-488923.schcom.kci_exact_null` k
+
+  ON o.universe = k.universe
+ AND o.pub_year = k.pub_year
+ AND o.subfield_id = k.subfield_id
+
+WHERE o.metadata_population = 'Full'
+  AND k.eligible_n25 = TRUE;
+
+-- ================================================================
+-- 2. VERIFY EXACT KCI POPULATION MATCH
+-- ================================================================
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM matched
+  WHERE n_papers != kci_n_papers
+     OR ABS(
+       observed_total_kci - kci_observed_total
+     ) > 1e-8
+) AS 'SEC4 and KCI populations are inconsistent';
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM matched
+  WHERE expected_between_kci IS NULL
+     OR expected_total_kci IS NULL
+     OR numerical_error_bound > TOL
+) AS 'Missing or inaccurate null expectations';
+
+-- ================================================================
+-- 3. NULL-ADJUSTED DECOMPOSITION
+--
+-- Excess total:
+--   observed total - expected total
+--
+-- Excess between:
+--   observed between - expected between
+--
+-- Expected within:
+--   expected total - expected between
+--
+-- Excess within:
+--   observed within - expected within
+-- ================================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec4_excess_decomposition`
+
+PARTITION BY RANGE_BUCKET(
+    pub_year,
+    GENERATE_ARRAY(2000, 2027, 1)
+)
+
+CLUSTER BY universe, subfield_id, dimension
+
+AS
+
+WITH components AS (
+
+  SELECT
+      *,
+
+      expected_total_kci
+        - expected_between_kci
+        AS expected_within_kci,
+
+      observed_total_kci
+        - expected_total_kci
+        AS excess_total_kci,
+
+      observed_between_kci
+        - expected_between_kci
+        AS excess_between_kci,
+
+      observed_within_kci
+        - (
+          expected_total_kci
+          - expected_between_kci
+        ) AS excess_within_kci
+
+  FROM matched
+
+)
+
+SELECT
+    *,
+
+    SAFE_DIVIDE(
+      excess_between_kci,
+      NULLIF(excess_total_kci, 0)
+    ) AS excess_between_share,
+
+    SAFE_DIVIDE(
+      excess_within_kci,
+      NULLIF(excess_total_kci, 0)
+    ) AS excess_within_share,
+
+    excess_total_kci
+      - excess_between_kci
+      - excess_within_kci
+      AS excess_decomposition_error
+
+FROM components;
+
+-- ================================================================
+-- 4. INCREMENTAL GEOGRAPHIC INFORMATION
+--
+-- I(G;Geography | Team)
+--   = I(G;Joint) - I(G;Team)
+--
+-- This is conditional on broad team-size categories,
+-- not exact author count.
+--
+-- Null-adjusted incremental information:
+--   observed increment - expected increment
+-- ================================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec4_incremental_geography`
+
+PARTITION BY RANGE_BUCKET(
+    pub_year,
+    GENERATE_ARRAY(2000, 2027, 1)
+)
+
+CLUSTER BY universe, subfield_id
+
+AS
+
+WITH wide AS (
+
+  SELECT
+      universe,
+      pub_year,
+      subfield_id,
+
+      MAX(IF(
+        dimension = 'Team',
+        observed_between_kci,
+        NULL
+      )) AS observed_team,
+
+      MAX(IF(
+        dimension = 'Joint',
+        observed_between_kci,
+        NULL
+      )) AS observed_joint,
+
+      MAX(IF(
+        dimension = 'Team',
+        expected_between_kci,
+        NULL
+      )) AS expected_team,
+
+      MAX(IF(
+        dimension = 'Joint',
+        expected_between_kci,
+        NULL
+      )) AS expected_joint,
+
+      MAX(IF(
+        dimension = 'Geography',
+        observed_between_kci,
+        NULL
+      )) AS observed_geography,
+
+      MAX(IF(
+        dimension = 'Geography',
+        expected_between_kci,
+        NULL
+      )) AS expected_geography,
+
+      MAX(observed_total_kci)
+        AS observed_total_kci,
+
+      MAX(excess_total_kci)
+        AS excess_total_kci,
+
+      MAX(n_papers) AS n_papers,
+
+      MAX(n_references) AS n_references
+
+  FROM
+  `aiwriting-488923.schcom.sec4_excess_decomposition`
+
+  GROUP BY
+      universe,
+      pub_year,
+      subfield_id
+
+)
+
+SELECT
+    *,
+
+    observed_joint - observed_team
+      AS observed_geo_given_team,
+
+    expected_joint - expected_team
+      AS expected_geo_given_team,
+
+    (
+      observed_joint - observed_team
+    ) - (
+      expected_joint - expected_team
+    ) AS excess_geo_given_team,
+
+    observed_joint - observed_geography
+      AS observed_team_given_geo,
+
+    expected_joint - expected_geography
+      AS expected_team_given_geo,
+
+    (
+      observed_joint - observed_geography
+    ) - (
+      expected_joint - expected_geography
+    ) AS excess_team_given_geo
+
+FROM wide
+
+WHERE observed_team IS NOT NULL
+  AND observed_joint IS NOT NULL
+  AND observed_geography IS NOT NULL
+  AND expected_team IS NOT NULL
+  AND expected_joint IS NOT NULL
+  AND expected_geography IS NOT NULL;
+
+-- ================================================================
+-- 5. ANNUAL NULL-ADJUSTED RESULTS
+--
+-- Equal-subfield aggregation.
+--
+-- IMPORTANT:
+--   Ratio of sums is used for the aggregate share.
+--   Do not average cell-level ratios.
+-- ================================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec4_excess_annual`
+
+AS
+
+WITH main AS (
+
+  SELECT
+      universe,
+      dimension,
+      pub_year,
+
+      COUNT(*) AS n_subfields,
+
+      SUM(n_papers) AS total_papers,
+
+      AVG(observed_total_kci)
+        AS mean_observed_total,
+
+      AVG(expected_total_kci)
+        AS mean_expected_total,
+
+      AVG(excess_total_kci)
+        AS mean_excess_total,
+
+      AVG(observed_between_kci)
+        AS mean_observed_between,
+
+      AVG(expected_between_kci)
+        AS mean_expected_between,
+
+      AVG(excess_between_kci)
+        AS mean_excess_between,
+
+      AVG(excess_within_kci)
+        AS mean_excess_within,
+
+      SAFE_DIVIDE(
+        SUM(excess_between_kci),
+        SUM(excess_total_kci)
+      ) AS aggregate_excess_between_share,
+
+      SAFE_DIVIDE(
+        SUM(excess_within_kci),
+        SUM(excess_total_kci)
+      ) AS aggregate_excess_within_share
+
+  FROM
+  `aiwriting-488923.schcom.sec4_excess_decomposition`
+
+  GROUP BY
+      universe,
+      dimension,
+      pub_year
+
+),
+
+incremental AS (
+
+  SELECT
+      universe,
+      pub_year,
+
+      AVG(observed_geo_given_team)
+        AS mean_observed_geo_given_team,
+
+      AVG(expected_geo_given_team)
+        AS mean_expected_geo_given_team,
+
+      AVG(excess_geo_given_team)
+        AS mean_excess_geo_given_team,
+
+      AVG(excess_team_given_geo)
+        AS mean_excess_team_given_geo
+
+  FROM
+  `aiwriting-488923.schcom.sec4_incremental_geography`
+
+  GROUP BY
+      universe,
+      pub_year
+
+)
+
+SELECT
+    m.*,
+
+    i.mean_observed_geo_given_team,
+    i.mean_expected_geo_given_team,
+    i.mean_excess_geo_given_team,
+    i.mean_excess_team_given_geo
+
+FROM main m
+
+LEFT JOIN incremental i
+USING (universe, pub_year);
+
+-- ================================================================
+-- 6. VALIDATE DECOMPOSITION AND INFORMATION BOUNDS
+-- ================================================================
+
+CREATE OR REPLACE TABLE
+`aiwriting-488923.schcom.sec4_stage3_validation`
+
+AS
+
+WITH decomposition_checks AS (
+
+  SELECT
+      universe,
+      dimension,
+
+      COUNT(*) AS n_cells,
+
+      MAX(ABS(excess_decomposition_error))
+        AS max_excess_identity_error,
+
+      MAX(ABS(
+        observed_total_kci - kci_observed_total
+      )) AS max_kci_reconciliation_error,
+
+      MIN(expected_between_kci)
+        AS min_expected_between,
+
+      MIN(expected_within_kci)
+        AS min_expected_within,
+
+      MAX(numerical_error_bound)
+        AS max_between_numerical_error
+
+  FROM
+  `aiwriting-488923.schcom.sec4_excess_decomposition`
+
+  GROUP BY
+      universe,
+      dimension
+
+),
+
+increment_checks AS (
+
+  SELECT
+      universe,
+
+      COUNT(*) AS n_incremental_cells,
+
+      MIN(observed_geo_given_team)
+        AS min_observed_geo_given_team,
+
+      MIN(expected_geo_given_team)
+        AS min_expected_geo_given_team,
+
+      MIN(observed_team_given_geo)
+        AS min_observed_team_given_geo,
+
+      MIN(expected_team_given_geo)
+        AS min_expected_team_given_geo
+
+  FROM
+  `aiwriting-488923.schcom.sec4_incremental_geography`
+
+  GROUP BY universe
+
+)
+
+SELECT
+    d.*,
+
+    i.n_incremental_cells,
+    i.min_observed_geo_given_team,
+    i.min_expected_geo_given_team,
+    i.min_observed_team_given_geo,
+    i.min_expected_team_given_geo
+
+FROM decomposition_checks d
+
+LEFT JOIN increment_checks i
+USING (universe);
+
+-- ================================================================
+-- 7. HARD VALIDATION
+--
+-- Allow numerical tolerance for expected components.
+-- ================================================================
+
+ASSERT (
+  SELECT COUNT(*) = 0
+  FROM
+  `aiwriting-488923.schcom.sec4_stage3_validation`
+
+  WHERE max_excess_identity_error > 1e-8
+     OR max_kci_reconciliation_error > 1e-8
+     OR min_expected_between < -TOL
+     OR min_expected_within < -TOL
+     OR min_observed_geo_given_team < -1e-8
+     OR min_expected_geo_given_team < -2*TOL
+     OR min_observed_team_given_geo < -1e-8
+     OR min_expected_team_given_geo < -2*TOL
+) AS 'SEC4 Stage 3 validation failed';
+
+-- ================================================================
+-- 8. DISPLAY VALIDATION
+-- ================================================================
+
+SELECT *
+FROM `aiwriting-488923.schcom.sec4_stage3_validation`
+ORDER BY universe, dimension;
+
+-- ================================================================
+-- 9. DISPLAY HISTORICAL SNAPSHOTS
+-- ================================================================
+
+SELECT
+    universe,
+    dimension,
+    pub_year,
+    n_subfields,
+
+    ROUND(mean_excess_total, 5)
+      AS excess_total,
+
+    ROUND(mean_excess_between, 5)
+      AS excess_between,
+
+    ROUND(mean_excess_within, 5)
+      AS excess_within,
+
+    ROUND(
+      100 * aggregate_excess_between_share,
+      2
+    ) AS between_pct_of_excess,
+
+    ROUND(mean_excess_geo_given_team, 5)
+      AS excess_geo_given_team
+
+FROM
+`aiwriting-488923.schcom.sec4_excess_annual`
+
+WHERE universe = 'CWTS_Core'
+  AND pub_year IN (2000, 2010, 2020, 2025)
+
+ORDER BY
+    dimension,
+    pub_year;
+
+-- ================================================================
+-- 10. DISPLAY 2000-2025 CHANGES
+--
+-- Descriptive endpoint comparison only.
+-- Formal paired-subfield inference comes next.
+-- ================================================================
+
+SELECT
+    universe,
+    dimension,
+
+    MAX(IF(
+      pub_year = 2000,
+      mean_excess_between,
+      NULL
+    )) AS between_2000,
+
+    MAX(IF(
+      pub_year = 2025,
+      mean_excess_between,
+      NULL
+    )) AS between_2025,
+
+    MAX(IF(
+      pub_year = 2025,
+      mean_excess_between,
+      NULL
+    ))
+    -
+    MAX(IF(
+      pub_year = 2000,
+      mean_excess_between,
+      NULL
+    )) AS between_change,
+
+    MAX(IF(
+      pub_year = 2000,
+      mean_excess_within,
+      NULL
+    )) AS within_2000,
+
+    MAX(IF(
+      pub_year = 2025,
+      mean_excess_within,
+      NULL
+    )) AS within_2025,
+
+    MAX(IF(
+      pub_year = 2025,
+      mean_excess_within,
+      NULL
+    ))
+    -
+    MAX(IF(
+      pub_year = 2000,
+      mean_excess_within,
+      NULL
+    )) AS within_change
+
+FROM
+`aiwriting-488923.schcom.sec4_excess_annual`
+
+GROUP BY
+    universe,
+    dimension
+
+ORDER BY
+    universe,
+    dimension;
+
+
