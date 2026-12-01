@@ -1,0 +1,1606 @@
+
+-- ============================================================
+-- FIGURE 4: KNOWLEDGE-OBJECT COHORT UPTAKE
+-- MASTER PIPELINE | 2000-2024
+--
+-- Source:
+--   subugoe-collaborative.openalex_walden.works
+--   aiwriting-488923.schcom.reference_edges
+--   aiwriting-488923.schcom.paper_metrics
+--   aiwriting-488923.schcom.source_panel
+--
+-- Option A: Five_Type
+-- Option B: Broad
+--
+-- Windows: 1, 2, 3, 5, 10 years
+-- Citing years through 2025
+--
+-- Non-XPAC, non-paratext cited objects
+-- Zero-cited objects retained in denominators
+-- ============================================================
+
+-- ============================================================
+-- STAGE 1. MASTER OBJECT COHORTS
+-- Run once. Preserve raw type and classification.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.obj4_master`
+PARTITION BY RANGE_BUCKET(
+  cohort_year, GENERATE_ARRAY(2000, 2026, 1)
+)
+CLUSTER BY work_id, object_type AS
+
+SELECT
+  id AS work_id,
+  publication_year AS cohort_year,
+
+  COALESCE(
+    NULLIF(LOWER(TRIM(type)), ''),
+    'unknown'
+  ) AS object_type,
+
+  COALESCE(
+    primary_topic.field.id,
+    'UNKNOWN'
+  ) AS field_id,
+
+  COALESCE(
+    primary_topic.subfield.id,
+    'UNKNOWN'
+  ) AS subfield_id,
+
+  COALESCE(is_xpac, FALSE) AS is_xpac,
+  COALESCE(is_paratext, FALSE) AS is_paratext,
+
+  doi IS NOT NULL
+    AND TRIM(doi) != '' AS has_doi,
+
+  created_date
+
+FROM `subugoe-collaborative.openalex_walden.works`
+
+WHERE publication_year BETWEEN 2000 AND 2024
+  AND id IS NOT NULL;
+
+-- Check uniqueness before downstream processing.
+
+ASSERT (
+  SELECT COUNT(*) = COUNT(DISTINCT work_id)
+  FROM `aiwriting-488923.schcom.obj4_master`
+) AS 'Duplicate work IDs in master object table';
+
+-- ============================================================
+-- STAGE 2. ELIGIBLE OBJECTS
+-- All types retained, including unknown.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.obj4_eligible`
+PARTITION BY RANGE_BUCKET(
+  cohort_year, GENERATE_ARRAY(2000, 2026, 1)
+)
+CLUSTER BY work_id, object_type AS
+
+SELECT
+  work_id,
+  cohort_year,
+  object_type,
+  field_id,
+  subfield_id,
+  has_doi,
+  created_date,
+
+  object_type IN (
+    'article',
+    'book',
+    'book-chapter',
+    'conference-paper',
+    'preprint'
+  ) AS in_five_type
+
+FROM `aiwriting-488923.schcom.obj4_master`
+
+WHERE NOT is_xpac
+  AND NOT is_paratext;
+
+-- ============================================================
+-- STAGE 3. OBJECT-LEVEL CLASSIFICATION DIMENSIONS
+--
+-- Three levels:
+--   ALL      entire cohort
+--   FIELD    broad field
+--   SUBFIELD subfield
+--
+-- We store all three rather than recomputing them.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.obj4_object_strata`
+CLUSTER BY cohort_year, level, stratum_id AS
+
+SELECT
+  work_id,
+  cohort_year,
+  object_type,
+  in_five_type,
+  'ALL' AS level,
+  'ALL' AS stratum_id
+FROM `aiwriting-488923.schcom.obj4_eligible`
+
+UNION ALL
+
+SELECT
+  work_id,
+  cohort_year,
+  object_type,
+  in_five_type,
+  'FIELD' AS level,
+  field_id AS stratum_id
+FROM `aiwriting-488923.schcom.obj4_eligible`
+
+UNION ALL
+
+SELECT
+  work_id,
+  cohort_year,
+  object_type,
+  in_five_type,
+  'SUBFIELD' AS level,
+  subfield_id AS stratum_id
+FROM `aiwriting-488923.schcom.obj4_eligible`;
+
+-- ============================================================
+-- STAGE 4. OBJECT DENOMINATORS
+-- Zero-cited objects remain included.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.obj4_denominators`
+CLUSTER BY object_universe, cohort_year, level, stratum_id AS
+
+WITH expanded AS (
+  SELECT
+    o.cohort_year,
+    o.level,
+    o.stratum_id,
+    o.object_type,
+    object_universe
+  FROM `aiwriting-488923.schcom.obj4_object_strata` o
+
+  CROSS JOIN UNNEST(
+    ARRAY_CONCAT(
+      ['Broad'],
+      IF(
+        o.in_five_type,
+        ['Five_Type'],
+        ARRAY<STRING>[]
+      )
+    )
+  ) AS object_universe
+)
+
+SELECT
+  object_universe,
+  cohort_year,
+  level,
+  stratum_id,
+  object_type,
+  COUNT(*) AS n_objects
+
+FROM expanded
+
+GROUP BY
+  object_universe,
+  cohort_year,
+  level,
+  stratum_id,
+  object_type;
+
+-- ============================================================
+-- STAGE 5. CITING PAPER UNIVERSE
+--
+-- Restrict citing works using existing paper_metrics.
+-- Deduplicate source_panel to prevent join multiplication.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.obj4_citing_membership`
+CLUSTER BY work_id, pub_year AS
+
+WITH source_flags AS (
+  SELECT
+    source_id,
+    LOGICAL_OR(
+      COALESCE(in_panel_26, FALSE)
+    ) AS in_panel_26
+  FROM `aiwriting-488923.schcom.source_panel`
+  GROUP BY source_id
+),
+
+paper_flags AS (
+  SELECT
+    p.work_id,
+    p.pub_year,
+
+    LOGICAL_OR(
+      COALESCE(p.is_cwts_core, FALSE)
+    ) AS is_core,
+
+    LOGICAL_OR(
+      COALESCE(p.is_cwts_core, FALSE)
+      AND COALESCE(s.in_panel_26, FALSE)
+    ) AS is_fixed26
+
+  FROM `aiwriting-488923.schcom.paper_metrics` p
+
+  LEFT JOIN source_flags s
+    ON p.source_id = s.source_id
+
+  WHERE p.pub_year BETWEEN 2001 AND 2025
+
+  GROUP BY p.work_id, p.pub_year
+)
+
+SELECT
+  work_id,
+  pub_year,
+  universe
+
+FROM paper_flags
+
+CROSS JOIN UNNEST(
+  ARRAY_CONCAT(
+    ['All'],
+    IF(is_core, ['CWTS_Core'], ARRAY<STRING>[]),
+    IF(
+      is_fixed26,
+      ['CWTS_Core_Fixed26'],
+      ARRAY<STRING>[]
+    )
+  )
+) AS universe;
+
+-- ============================================================
+-- STAGE 6. INCOMING CITATIONS
+--
+-- One cited object, one citing paper, one citing year.
+-- Only subsequent citations, ages 1-10.
+--
+-- This is the principal expensive citation-edge scan.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.obj4_incoming_edges`
+PARTITION BY RANGE_BUCKET(
+  cohort_year, GENERATE_ARRAY(2000, 2026, 1)
+)
+CLUSTER BY cited_work_id, universe AS
+
+SELECT DISTINCT
+  o.work_id AS cited_work_id,
+  o.cohort_year,
+  e.pub_year AS citing_year,
+  e.pub_year - o.cohort_year AS citation_age,
+  e.work_id AS citing_work_id,
+  m.universe
+
+FROM `aiwriting-488923.schcom.reference_edges` e
+
+JOIN `aiwriting-488923.schcom.obj4_eligible` o
+  ON e.cited_work_id = o.work_id
+ AND e.pub_year > o.cohort_year
+ AND e.pub_year <= o.cohort_year + 10
+
+JOIN `aiwriting-488923.schcom.obj4_citing_membership` m
+  ON e.work_id = m.work_id
+ AND e.pub_year = m.pub_year
+
+WHERE e.pub_year BETWEEN 2001 AND 2025
+  AND e.cited_work_id IS NOT NULL;
+
+-- ============================================================
+-- STAGE 7. PER-OBJECT CITATION HISTORIES
+--
+-- One row per cited object, citing universe and age.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.obj4_object_age_counts`
+CLUSTER BY cited_work_id, universe, citation_age AS
+
+SELECT
+  cited_work_id,
+  cohort_year,
+  universe,
+  citation_age,
+  COUNT(*) AS n_citations
+
+FROM `aiwriting-488923.schcom.obj4_incoming_edges`
+
+GROUP BY
+  cited_work_id,
+  cohort_year,
+  universe,
+  citation_age;
+
+-- ============================================================
+-- STAGE 8. CUMULATIVE OBJECT CITATIONS
+--
+-- Each citation window includes ages 1 through w.
+-- An object cited in several years is counted once
+-- in n_objects_cited.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.obj4_object_windows`
+CLUSTER BY cohort_year, citation_window, universe AS
+
+WITH windows AS (
+  SELECT w
+  FROM UNNEST([1,2,3,5,10]) AS w
+),
+
+cumulative AS (
+  SELECT
+    a.cited_work_id,
+    a.cohort_year,
+    a.universe,
+    w.w AS citation_window,
+
+    SUM(a.n_citations) AS n_citations
+
+  FROM `aiwriting-488923.schcom.obj4_object_age_counts` a
+
+  CROSS JOIN windows w
+
+  WHERE a.citation_age <= w.w
+    AND a.cohort_year + w.w <= 2025
+
+  GROUP BY
+    a.cited_work_id,
+    a.cohort_year,
+    a.universe,
+    citation_window
+)
+
+SELECT *
+FROM cumulative;
+
+-- ============================================================
+-- STAGE 9. AGGREGATE CITATIONS BY OBJECT TYPE AND STRATUM
+--
+-- Both analytical universes derived from identical
+-- object-level citation histories.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.obj4_citation_counts`
+CLUSTER BY object_universe, cohort_year, citation_window,
+           level AS
+
+WITH expanded AS (
+  SELECT
+    o.cohort_year,
+    o.level,
+    o.stratum_id,
+    o.object_type,
+
+    c.universe,
+    c.citation_window,
+    c.cited_work_id,
+    c.n_citations,
+
+    object_universe
+
+  FROM `aiwriting-488923.schcom.obj4_object_windows` c
+
+  JOIN `aiwriting-488923.schcom.obj4_object_strata` o
+    ON c.cited_work_id = o.work_id
+
+  CROSS JOIN UNNEST(
+    ARRAY_CONCAT(
+      ['Broad'],
+      IF(
+        o.in_five_type,
+        ['Five_Type'],
+        ARRAY<STRING>[]
+      )
+    )
+  ) AS object_universe
+)
+
+SELECT
+  object_universe,
+  cohort_year,
+  citation_window,
+  universe,
+  level,
+  stratum_id,
+  object_type,
+
+  SUM(n_citations) AS n_citations,
+  COUNT(*) AS n_objects_cited
+
+FROM expanded
+
+GROUP BY
+  object_universe,
+  cohort_year,
+  citation_window,
+  universe,
+  level,
+  stratum_id,
+  object_type;
+
+-- ============================================================
+-- STAGE 10. COMPLETE ZERO-CITATION CELLS
+--
+-- Every eligible cohort/type/stratum appears even when
+-- no citations are observed.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.obj4_uptake_cells`
+CLUSTER BY object_universe, citation_window,
+           cohort_year, level AS
+
+WITH windows AS (
+  SELECT w
+  FROM UNNEST([1,2,3,5,10]) AS w
+),
+
+universes AS (
+  SELECT universe
+  FROM UNNEST([
+    'All',
+    'CWTS_Core',
+    'CWTS_Core_Fixed26'
+  ]) AS universe
+),
+
+complete_grid AS (
+  SELECT
+    d.*,
+    w.w AS citation_window,
+    u.universe
+
+  FROM `aiwriting-488923.schcom.obj4_denominators` d
+
+  CROSS JOIN windows w
+  CROSS JOIN universes u
+
+  WHERE d.cohort_year + w.w <= 2025
+),
+
+completed AS (
+  SELECT
+    g.*,
+
+    COALESCE(c.n_citations, 0)
+      AS n_citations,
+
+    COALESCE(c.n_objects_cited, 0)
+      AS n_objects_cited
+
+  FROM complete_grid g
+
+  LEFT JOIN `aiwriting-488923.schcom.obj4_citation_counts` c
+
+    USING (
+      object_universe,
+      cohort_year,
+      citation_window,
+      universe,
+      level,
+      stratum_id,
+      object_type
+    )
+)
+
+SELECT
+  *,
+
+  SAFE_DIVIDE(
+    n_citations,
+    n_objects
+  ) AS citations_per_object,
+
+  SAFE_DIVIDE(
+    n_objects_cited,
+    n_objects
+  ) AS share_objects_cited
+
+FROM completed;
+
+-- ============================================================
+-- STAGE 11. COHORT TOTALS AND RAW CCE
+--
+-- CCE = citation share / object share
+--
+-- This is the unstandardized, composition-based index.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.obj4_raw_cce`
+CLUSTER BY object_universe, citation_window,
+           cohort_year, level AS
+
+WITH totals AS (
+  SELECT
+    object_universe,
+    cohort_year,
+    citation_window,
+    universe,
+    level,
+    stratum_id,
+
+    SUM(n_objects) AS total_objects,
+    SUM(n_citations) AS total_citations
+
+  FROM `aiwriting-488923.schcom.obj4_uptake_cells`
+
+  GROUP BY
+    object_universe,
+    cohort_year,
+    citation_window,
+    universe,
+    level,
+    stratum_id
+)
+
+SELECT
+  c.*,
+
+  t.total_objects,
+  t.total_citations,
+
+  SAFE_DIVIDE(
+    c.n_objects,
+    t.total_objects
+  ) AS object_share,
+
+  SAFE_DIVIDE(
+    c.n_citations,
+    t.total_citations
+  ) AS citation_share,
+
+  SAFE_DIVIDE(
+    SAFE_DIVIDE(
+      c.n_citations,
+      t.total_citations
+    ),
+    SAFE_DIVIDE(
+      c.n_objects,
+      t.total_objects
+    )
+  ) AS raw_cce
+
+FROM `aiwriting-488923.schcom.obj4_uptake_cells` c
+
+JOIN totals t
+  USING (
+    object_universe,
+    cohort_year,
+    citation_window,
+    universe,
+    level,
+    stratum_id
+  );
+
+-- ============================================================
+-- STAGE 12. COMMON SUBFIELD SUPPORT
+--
+-- For each type, universe and citation window:
+--   - same subfields across all eligible cohorts
+--   - minimum 25 indexed objects per type/subfield/year
+--   - minimum 100 total objects per subfield/year
+--
+-- Unknown subfields are excluded from standardized
+-- analyses but retained in raw data.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.obj4_common_support`
+AS
+
+WITH candidates AS (
+  SELECT
+    *,
+    2025 - citation_window - 2000 + 1
+      AS required_cohorts
+
+  FROM `aiwriting-488923.schcom.obj4_raw_cce`
+
+  WHERE level = 'SUBFIELD'
+    AND stratum_id != 'UNKNOWN'
+),
+
+eligible AS (
+  SELECT
+    object_universe,
+    universe,
+    citation_window,
+    object_type,
+    stratum_id
+
+  FROM candidates
+
+  GROUP BY
+    object_universe,
+    universe,
+    citation_window,
+    object_type,
+    stratum_id
+
+  HAVING COUNT(DISTINCT cohort_year)
+           = MAX(required_cohorts)
+
+     AND MIN(n_objects) >= 25
+     AND MIN(total_objects) >= 100
+
+     AND COUNTIF(total_citations > 0)
+           = MAX(required_cohorts)
+)
+
+SELECT *
+FROM eligible;
+
+-- ============================================================
+-- STAGE 13. FIXED SUBFIELD WEIGHTS
+--
+-- For each object type and window, derive weights
+-- from pooled indexed-object counts.
+--
+-- The weights do not change between publication cohorts.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.obj4_fixed_weights`
+AS
+
+WITH pooled AS (
+  SELECT
+    c.object_universe,
+    c.universe,
+    c.citation_window,
+    c.object_type,
+    c.stratum_id,
+
+    SUM(c.n_objects) AS pooled_objects
+
+  FROM `aiwriting-488923.schcom.obj4_raw_cce` c
+
+  JOIN `aiwriting-488923.schcom.obj4_common_support` s
+
+    USING (
+      object_universe,
+      universe,
+      citation_window,
+      object_type,
+      stratum_id
+    )
+
+  WHERE c.level = 'SUBFIELD'
+
+  GROUP BY
+    c.object_universe,
+    c.universe,
+    c.citation_window,
+    c.object_type,
+    c.stratum_id
+)
+
+SELECT
+  *,
+
+  SAFE_DIVIDE(
+    pooled_objects,
+
+    SUM(pooled_objects) OVER (
+      PARTITION BY
+        object_universe,
+        universe,
+        citation_window,
+        object_type
+    )
+  ) AS fixed_weight
+
+FROM pooled;
+
+-- ============================================================
+-- STAGE 14. FIXED-SUBFIELD-WEIGHT CCE
+--
+-- Type-specific citation rate:
+--   n_citations / n_objects
+--
+-- Cohort-wide citation rate within same subfield:
+--   total_citations / total_objects
+--
+-- Both standardized using identical fixed weights.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.obj4_standardized_cce`
+AS
+
+WITH weighted AS (
+  SELECT
+    c.object_universe,
+    c.universe,
+    c.citation_window,
+    c.cohort_year,
+    c.object_type,
+    c.stratum_id,
+
+    w.fixed_weight,
+
+    c.n_objects,
+    c.n_citations,
+    c.n_objects_cited,
+
+    c.citations_per_object,
+    c.share_objects_cited,
+
+    SAFE_DIVIDE(
+      c.total_citations,
+      c.total_objects
+    ) AS overall_citation_rate
+
+  FROM `aiwriting-488923.schcom.obj4_raw_cce` c
+
+  JOIN `aiwriting-488923.schcom.obj4_fixed_weights` w
+
+    USING (
+      object_universe,
+      universe,
+      citation_window,
+      object_type,
+      stratum_id
+    )
+
+  WHERE c.level = 'SUBFIELD'
+),
+
+aggregated AS (
+  SELECT
+    object_universe,
+    universe,
+    citation_window,
+    cohort_year,
+    object_type,
+
+    COUNT(*) AS n_common_subfields,
+
+    SUM(n_objects) AS n_objects_supported,
+    SUM(n_citations) AS n_citations_supported,
+
+    SUM(
+      fixed_weight * citations_per_object
+    ) AS standardized_type_rate,
+
+    SUM(
+      fixed_weight * overall_citation_rate
+    ) AS standardized_overall_rate,
+
+    SUM(
+      fixed_weight * share_objects_cited
+    ) AS standardized_share_cited
+
+  FROM weighted
+
+  GROUP BY
+    object_universe,
+    universe,
+    citation_window,
+    cohort_year,
+    object_type
+)
+
+SELECT
+  *,
+
+  SAFE_DIVIDE(
+    standardized_type_rate,
+    standardized_overall_rate
+  ) AS standardized_cce
+
+FROM aggregated;
+
+-- ============================================================
+-- STAGE 15. CORE VALIDATIONS
+-- ============================================================
+
+-- 15A. No duplicate completed cells.
+
+ASSERT (
+  SELECT COUNT(*) = COUNT(DISTINCT TO_JSON_STRING(
+    STRUCT(
+      object_universe,
+      cohort_year,
+      citation_window,
+      universe,
+      level,
+      stratum_id,
+      object_type
+    )
+  ))
+  FROM `aiwriting-488923.schcom.obj4_uptake_cells`
+) AS 'Duplicate uptake cells';
+
+-- 15B. Cited objects cannot exceed indexed objects.
+
+ASSERT (
+  SELECT COUNTIF(
+    n_objects_cited > n_objects
+  ) = 0
+  FROM `aiwriting-488923.schcom.obj4_uptake_cells`
+) AS 'Cited-object count exceeds denominator';
+
+-- 15C. Standardized measures must be finite.
+
+ASSERT (
+  SELECT COUNTIF(
+    standardized_cce IS NULL
+    OR IS_NAN(standardized_cce)
+    OR IS_INF(standardized_cce)
+  ) = 0
+  FROM `aiwriting-488923.schcom.obj4_standardized_cce`
+) AS 'Invalid standardized CCE';
+
+-- 15D. Option A is a subset of Option B.
+
+ASSERT (
+  WITH paired AS (
+    SELECT
+      a.cohort_year,
+      a.citation_window,
+      a.universe,
+      a.level,
+      a.stratum_id,
+      a.object_type,
+      a.n_objects AS n_a,
+      b.n_objects AS n_b,
+      a.n_citations AS c_a,
+      b.n_citations AS c_b
+
+    FROM `aiwriting-488923.schcom.obj4_uptake_cells` a
+
+    JOIN `aiwriting-488923.schcom.obj4_uptake_cells` b
+      ON a.cohort_year = b.cohort_year
+     AND a.citation_window = b.citation_window
+     AND a.universe = b.universe
+     AND a.level = b.level
+     AND a.stratum_id = b.stratum_id
+     AND a.object_type = b.object_type
+
+    WHERE a.object_universe = 'Five_Type'
+      AND b.object_universe = 'Broad'
+  )
+
+  SELECT COUNTIF(
+    n_a != n_b OR c_a != c_b
+  ) = 0
+  FROM paired
+) AS 'Five_Type and Broad component counts differ';
+
+-- 15E. Verify expected number of cohorts by window.
+
+SELECT
+  object_universe,
+  universe,
+  citation_window,
+  object_type,
+
+  COUNT(*) AS n_cohorts,
+  MIN(n_common_subfields) AS min_subfields,
+  MAX(n_common_subfields) AS max_subfields,
+
+  COUNTIF(
+    standardized_cce IS NULL
+  ) AS n_missing
+
+FROM `aiwriting-488923.schcom.obj4_standardized_cce`
+
+WHERE object_type IN (
+  'article',
+  'book',
+  'book-chapter',
+  'conference-paper',
+  'preprint'
+)
+
+GROUP BY
+  object_universe,
+  universe,
+  citation_window,
+  object_type
+
+ORDER BY
+  object_universe,
+  universe,
+  citation_window,
+  object_type;
+
+-- ============================================================
+-- STAGE 16. MAIN RESULTS
+-- ============================================================
+
+SELECT
+  object_universe,
+  universe,
+  citation_window,
+  cohort_year,
+  object_type,
+
+  n_common_subfields,
+
+  ROUND(
+    standardized_cce, 5
+  ) AS standardized_cce,
+
+  ROUND(
+    standardized_type_rate, 5
+  ) AS standardized_citations_per_object,
+
+  ROUND(
+    100 * standardized_share_cited, 2
+  ) AS pct_objects_cited
+
+FROM `aiwriting-488923.schcom.obj4_standardized_cce`
+
+WHERE object_type IN (
+  'article',
+  'book',
+  'book-chapter',
+  'conference-paper',
+  'preprint'
+)
+
+ORDER BY
+  object_universe,
+  universe,
+  citation_window,
+  object_type,
+  cohort_year;
+
+
+-- FIGURE 4 | Matched-cohort window sensitivity and exact rate decomposition
+-- Uses only existing schcom.obj4_raw_cce. No raw works/reference scans.
+-- Common cohort years 2000-2015 for ALL five windows.
+-- Within each object universe / citing universe / object type, subfields are
+-- identical across all five windows and all 16 cohorts. Fixed weights are
+-- based on indexed object counts pooled over 2000-2015 (not citation counts).
+-- The standardized index is the ratio of weighted type rate to weighted
+-- within-subfield overall rate; not an average of subfield ratios.
+
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.obj4_matched_support` AS
+WITH eligible AS (
+ SELECT object_universe, universe, object_type, stratum_id,
+        COUNT(DISTINCT cohort_year) AS n_cohorts,
+        COUNT(DISTINCT citation_window) AS n_windows,
+        COUNT(*) AS n_cells,
+        MIN(n_objects) AS min_type_objects,
+        MIN(total_objects) AS min_all_objects,
+        COUNTIF(total_citations > 0 AND total_objects > 0) AS positive_benchmark_cells
+ FROM `aiwriting-488923.schcom.obj4_raw_cce`
+ WHERE level = 'SUBFIELD' AND stratum_id != 'UNKNOWN'
+   AND cohort_year BETWEEN 2000 AND 2015
+   AND citation_window IN (1,2,3,5,10)
+   AND object_type IN ('article','book','book-chapter','conference-paper','preprint')
+ GROUP BY 1,2,3,4
+)
+SELECT object_universe, universe, object_type, stratum_id
+FROM eligible
+WHERE n_cohorts = 16 AND n_windows = 5 AND n_cells = 80
+  AND min_type_objects >= 25 AND min_all_objects >= 100
+  AND positive_benchmark_cells = 80;
+
+-- Fixed weights: count each publication cohort once, NOT five times.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.obj4_matched_weights` AS
+WITH yearly AS (
+ SELECT DISTINCT c.object_universe, c.universe, c.object_type,
+        c.stratum_id, c.cohort_year, c.n_objects
+ FROM `aiwriting-488923.schcom.obj4_raw_cce` c
+ JOIN `aiwriting-488923.schcom.obj4_matched_support` s
+ USING (object_universe, universe, object_type, stratum_id)
+ WHERE c.level = 'SUBFIELD' AND c.cohort_year BETWEEN 2000 AND 2015
+   AND c.citation_window = 1
+), pooled AS (
+ SELECT object_universe, universe, object_type, stratum_id,
+        SUM(n_objects) AS pooled_objects
+ FROM yearly GROUP BY 1,2,3,4
+)
+SELECT *, SAFE_DIVIDE(pooled_objects,
+ SUM(pooled_objects) OVER (PARTITION BY object_universe,universe,object_type)) AS fixed_weight
+FROM pooled;
+
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.obj4_matched_window_rates` AS
+WITH weighted AS (
+ SELECT c.object_universe, c.universe, c.object_type, c.cohort_year,
+        c.citation_window, c.stratum_id, w.fixed_weight,
+        c.n_objects, c.n_citations, c.n_objects_cited,
+        SAFE_DIVIDE(c.n_citations,c.n_objects) AS type_rate,
+        SAFE_DIVIDE(c.total_citations,c.total_objects) AS benchmark_rate,
+        SAFE_DIVIDE(c.n_objects_cited,c.n_objects) AS cited_share
+ FROM `aiwriting-488923.schcom.obj4_raw_cce` c
+ JOIN `aiwriting-488923.schcom.obj4_matched_weights` w
+ USING (object_universe, universe, object_type, stratum_id)
+ WHERE c.level = 'SUBFIELD' AND c.cohort_year BETWEEN 2000 AND 2015
+   AND c.citation_window IN (1,2,3,5,10)
+), aggregated AS (
+ SELECT object_universe, universe, object_type, cohort_year, citation_window,
+        COUNT(*) AS n_subfields,
+        SUM(n_objects) AS n_supported_objects,
+        SUM(n_citations) AS n_supported_citations,
+        SUM(fixed_weight * type_rate) AS standardized_type_rate,
+        SUM(fixed_weight * benchmark_rate) AS standardized_benchmark_rate,
+        SUM(fixed_weight * cited_share) AS standardized_fraction_cited
+ FROM weighted GROUP BY 1,2,3,4,5
+)
+SELECT *, SAFE_DIVIDE(standardized_type_rate,standardized_benchmark_rate) AS standardized_cce
+FROM aggregated;
+
+-- Check completeness and positive rates for exact logarithmic decomposition.
+ASSERT (
+ SELECT COUNT(*) = 2*3*5*16*5
+   AND COUNTIF(standardized_type_rate IS NULL OR standardized_type_rate <= 0
+     OR standardized_benchmark_rate IS NULL OR standardized_benchmark_rate <= 0
+     OR standardized_cce IS NULL OR IS_NAN(standardized_cce) OR IS_INF(standardized_cce)) = 0
+ FROM `aiwriting-488923.schcom.obj4_matched_window_rates`
+) AS 'Incomplete matched panel or invalid rate; inspect support before proceeding';
+
+-- Exact decomposition: Delta log(CCE) = Delta log(type rate) - Delta log(benchmark rate).
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.obj4_matched_window_changes` AS
+WITH endpoints AS (
+ SELECT object_universe, universe, object_type, citation_window,
+  MAX(IF(cohort_year=2000,standardized_cce,NULL)) AS cce_2000,
+  MAX(IF(cohort_year=2015,standardized_cce,NULL)) AS cce_2015,
+  MAX(IF(cohort_year=2000,standardized_type_rate,NULL)) AS type_2000,
+  MAX(IF(cohort_year=2015,standardized_type_rate,NULL)) AS type_2015,
+  MAX(IF(cohort_year=2000,standardized_benchmark_rate,NULL)) AS bench_2000,
+  MAX(IF(cohort_year=2015,standardized_benchmark_rate,NULL)) AS bench_2015,
+  MIN(n_subfields) AS min_subfields,
+  MAX(n_subfields) AS max_subfields
+ FROM `aiwriting-488923.schcom.obj4_matched_window_rates`
+ GROUP BY 1,2,3,4
+)
+SELECT *,
+ 100*(SAFE_DIVIDE(cce_2015,cce_2000)-1) AS cce_change_pct,
+ 100*(SAFE_DIVIDE(type_2015,type_2000)-1) AS type_rate_change_pct,
+ 100*(SAFE_DIVIDE(bench_2015,bench_2000)-1) AS benchmark_change_pct,
+ LN(cce_2015/cce_2000) AS delta_log_cce,
+ LN(type_2015/type_2000) AS delta_log_type,
+ LN(bench_2015/bench_2000) AS delta_log_benchmark,
+ LN(cce_2015/cce_2000)-LN(type_2015/type_2000)+LN(bench_2015/bench_2000)
+ AS decomposition_residual
+FROM endpoints;
+
+ASSERT (
+ SELECT COUNT(*) = 2*3*5*5
+ AND COUNTIF(ABS(decomposition_residual)>1e-9 OR min_subfields!=max_subfields)=0
+ FROM `aiwriting-488923.schcom.obj4_matched_window_changes`
+) AS 'Decomposition identity or subfield support failed';
+
+-- MAIN REPORT: matched 2000-2015 endpoints for the primary population.
+SELECT object_universe, object_type, citation_window, min_subfields AS n_subfields,
+ ROUND(cce_2000,4) AS cce_2000, ROUND(cce_2015,4) AS cce_2015,
+ ROUND(cce_change_pct,2) AS cce_change_pct,
+ ROUND(type_rate_change_pct,2) AS type_rate_change_pct,
+ ROUND(benchmark_change_pct,2) AS benchmark_change_pct,
+ ROUND(delta_log_type,4) AS delta_log_type,
+ ROUND(delta_log_benchmark,4) AS delta_log_benchmark
+FROM `aiwriting-488923.schcom.obj4_matched_window_changes`
+WHERE universe='CWTS_Core_Fixed26'
+ORDER BY object_universe,object_type,citation_window;
+
+-- CROSS-UNIVERSE SUMMARY: five-year, matched 2000-2015.
+SELECT object_universe,universe,object_type,n_subfields,
+ ROUND(standardized_cce,4) AS cce,cohort_year
+FROM `aiwriting-488923.schcom.obj4_matched_window_rates`
+WHERE citation_window=5 AND cohort_year IN (2000,2015)
+ORDER BY object_universe,universe,object_type,cohort_year;
+
+-- Optional support coverage diagnostic: share of ALL indexed objects retained
+-- in matched subfields, by type, cohort and object universe. This uses the
+-- all-subfield denominator (not only citation-positive works).
+SELECT d.object_universe, d.object_type, d.cohort_year,
+ SUM(IF(s.stratum_id IS NOT NULL,d.n_objects,0)) AS supported_objects,
+ SUM(d.n_objects) AS all_objects_in_subfield_rows,
+ ROUND(100*SAFE_DIVIDE(SUM(IF(s.stratum_id IS NOT NULL,d.n_objects,0)),
+ SUM(d.n_objects)),2) AS pct_supported
+FROM `aiwriting-488923.schcom.obj4_denominators` d
+LEFT JOIN (SELECT DISTINCT object_universe,object_type,stratum_id
+           FROM `aiwriting-488923.schcom.obj4_matched_support`
+           WHERE universe='CWTS_Core_Fixed26') s
+ ON d.object_universe=s.object_universe AND d.object_type=s.object_type
+ AND d.stratum_id=s.stratum_id
+WHERE d.level='SUBFIELD' AND d.cohort_year BETWEEN 2000 AND 2015
+ AND d.object_type IN ('article','book','book-chapter','conference-paper','preprint')
+GROUP BY 1,2,3
+ORDER BY object_universe,object_type,cohort_year;
+
+
+-- FIGURE 4 | Citing-year diagnostics and preprint supply / uptake decomposition
+-- Runs ONLY on existing schcom.obj4_* derived tables. No raw works/edges scans.
+-- Citing year t = cited cohort c + citation age a.
+-- The same citing-year comparison holds citing-year volume constant across types,
+-- but age and cited-cohort effects remain linked (t=c+a).
+
+-- 1. Reconstruct annual (noncumulative) citation counts by cohort, type,
+--    cited subfield, citation age, and citing universe.
+--    Object-age counts have one row per cited work x age x universe;
+--    zero-cited works enter through denominators in the next step.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.obj4_citingyear_type_cells` AS
+WITH ages AS (
+  SELECT age FROM UNNEST(GENERATE_ARRAY(1,10)) AS age
+), universes AS (
+  SELECT universe FROM UNNEST(['All','CWTS_Core','CWTS_Core_Fixed26']) AS universe
+), by_object AS (
+  SELECT o.cohort_year, o.object_type, o.subfield_id AS stratum_id,
+         a.universe, a.citation_age, SUM(a.n_citations) AS n_citations,
+         COUNT(*) AS n_objects_cited_at_age
+  FROM `aiwriting-488923.schcom.obj4_object_age_counts` a
+  JOIN `aiwriting-488923.schcom.obj4_eligible` o
+    ON a.cited_work_id=o.work_id AND a.cohort_year=o.cohort_year
+  WHERE a.citation_age BETWEEN 1 AND 10
+  GROUP BY 1,2,3,4,5
+), cells AS (
+  SELECT d.object_universe,d.cohort_year,d.object_type,d.stratum_id,
+         u.universe, a.age AS citation_age,
+         d.cohort_year+a.age AS citing_year,d.n_objects,
+         COALESCE(b.n_citations,0) AS n_citations,
+         COALESCE(b.n_objects_cited_at_age,0) AS n_objects_cited_at_age
+  FROM `aiwriting-488923.schcom.obj4_denominators` d
+  CROSS JOIN universes u
+  CROSS JOIN ages a
+  LEFT JOIN by_object b
+    ON b.cohort_year=d.cohort_year AND b.object_type=d.object_type
+   AND b.stratum_id=d.stratum_id AND b.universe=u.universe
+   AND b.citation_age=a.age
+  WHERE d.level='SUBFIELD' AND d.cohort_year+a.age<=2025
+)
+SELECT *, SAFE_DIVIDE(n_citations,n_objects) AS citations_per_object_at_age,
+       SAFE_DIVIDE(n_objects_cited_at_age,n_objects) AS share_cited_at_age
+FROM cells;
+
+-- 2. Within the same citing year and citation age, compare the type-specific
+--    rate against the entire indexed-object universe rate in the SAME subfield.
+--    Citing year and age fixed means cited cohort is necessarily fixed.
+--    The benchmark is recomputed separately for Five_Type and Broad.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.obj4_citingyear_comparisons` AS
+WITH totals AS (
+ SELECT object_universe,universe,citing_year,citation_age,stratum_id,
+        SUM(n_objects) AS all_objects,SUM(n_citations) AS all_citations
+ FROM `aiwriting-488923.schcom.obj4_citingyear_type_cells`
+ GROUP BY 1,2,3,4,5
+)
+SELECT c.*,
+       SAFE_DIVIDE(t.all_citations,t.all_objects) AS cohort_benchmark_rate,
+       SAFE_DIVIDE(c.citations_per_object_at_age,
+                   SAFE_DIVIDE(t.all_citations,t.all_objects)) AS within_year_age_cce
+FROM `aiwriting-488923.schcom.obj4_citingyear_type_cells` c
+JOIN totals t USING(object_universe,universe,citing_year,citation_age,stratum_id);
+
+-- 3. Matched citation ages 1,2,3,5: fixed subfield support and fixed weights.
+--    This is a descriptive age-specific series, not independent APC identification.
+--    Reuse the already validated common 2000-2015 subfield set and weights.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.obj4_citingyear_standardized` AS
+WITH weighted AS (
+ SELECT c.*,w.fixed_weight
+ FROM `aiwriting-488923.schcom.obj4_citingyear_comparisons` c
+ JOIN `aiwriting-488923.schcom.obj4_matched_weights` w
+ USING(object_universe,universe,object_type,stratum_id)
+ WHERE c.cohort_year BETWEEN 2000 AND 2015
+   AND c.citation_age IN (1,2,3,5)
+), summarized AS (
+ SELECT object_universe,universe,object_type,citation_age,citing_year,cohort_year,
+        COUNT(*) AS n_subfields,
+        SUM(fixed_weight*citations_per_object_at_age) AS type_rate,
+        SUM(fixed_weight*cohort_benchmark_rate) AS benchmark_rate,
+        SUM(fixed_weight*share_cited_at_age) AS share_cited
+ FROM weighted GROUP BY 1,2,3,4,5,6
+)
+SELECT *,SAFE_DIVIDE(type_rate,benchmark_rate) AS age_specific_cce
+FROM summarized;
+
+-- 4. Exact preprint supply / incidence / conditional-intensity decomposition.
+--    C = N * (D/N) * (C/D), where D is distinct preprints cited in window.
+--    Raw totals are all-subfield cells (level='ALL'); no support exclusion.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.obj4_preprint_components` AS
+WITH base AS (
+ SELECT object_universe,universe,cohort_year,citation_window,object_type,
+        n_objects,n_citations,n_objects_cited,
+        SAFE_DIVIDE(n_objects_cited,n_objects) AS incidence,
+        SAFE_DIVIDE(n_citations,n_objects_cited) AS citations_per_cited_object,
+        SAFE_DIVIDE(n_citations,n_objects) AS citations_per_indexed_object
+ FROM `aiwriting-488923.schcom.obj4_uptake_cells`
+ WHERE level='ALL' AND stratum_id='ALL'
+   AND object_type IN ('preprint','article','book','book-chapter','conference-paper')
+)
+SELECT * FROM base;
+
+-- 5. Historical decomposition for matched 2000-2015 cohorts, by window.
+--    Decomposes observed citation-count change into number of indexed objects,
+--    incidence of receiving >=1 observed citation, and intensity among cited.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.obj4_preprint_change_decomposition` AS
+WITH ep AS (
+ SELECT object_universe,universe,citation_window,object_type,
+   MAX(IF(cohort_year=2000,n_objects,NULL)) AS n0,
+   MAX(IF(cohort_year=2015,n_objects,NULL)) AS n1,
+   MAX(IF(cohort_year=2000,n_citations,NULL)) AS c0,
+   MAX(IF(cohort_year=2015,n_citations,NULL)) AS c1,
+   MAX(IF(cohort_year=2000,incidence,NULL)) AS p0,
+   MAX(IF(cohort_year=2015,incidence,NULL)) AS p1,
+   MAX(IF(cohort_year=2000,citations_per_cited_object,NULL)) AS m0,
+   MAX(IF(cohort_year=2015,citations_per_cited_object,NULL)) AS m1
+ FROM `aiwriting-488923.schcom.obj4_preprint_components`
+ WHERE cohort_year IN (2000,2015)
+ GROUP BY 1,2,3,4
+)
+SELECT *,
+  100*(SAFE_DIVIDE(n1,n0)-1) AS supply_change_pct,
+  100*(SAFE_DIVIDE(p1,p0)-1) AS incidence_change_pct,
+  100*(SAFE_DIVIDE(m1,m0)-1) AS conditional_intensity_change_pct,
+  100*(SAFE_DIVIDE(c1,c0)-1) AS citation_count_change_pct,
+  LN(n1/n0) AS delta_log_supply,
+  LN(p1/p0) AS delta_log_incidence,
+  LN(m1/m0) AS delta_log_conditional_intensity,
+  LN(c1/c0) AS delta_log_citations,
+  LN(c1/c0)-LN(n1/n0)-LN(p1/p0)-LN(m1/m0) AS identity_error
+FROM ep
+WHERE LEAST(n0,n1,c0,c1,p0,p1,m0,m1)>0;
+
+-- VALIDATIONS
+ASSERT (
+ SELECT COUNTIF(n_objects_cited_at_age>n_objects OR n_citations<0)>0
+ FROM `aiwriting-488923.schcom.obj4_citingyear_type_cells`
+)=FALSE AS 'Invalid citing-year cells';
+ASSERT (
+ SELECT COUNTIF(ABS(identity_error)>1e-8)>0
+ FROM `aiwriting-488923.schcom.obj4_preprint_change_decomposition`
+)=FALSE AS 'Preprint supply decomposition does not reconcile';
+ASSERT (
+ SELECT COUNTIF(age_specific_cce IS NULL OR IS_NAN(age_specific_cce)
+                OR IS_INF(age_specific_cce))>0
+ FROM `aiwriting-488923.schcom.obj4_citingyear_standardized`
+)=FALSE AS 'Invalid citing-year CCE';
+
+-- REPORT 1: matched-age within-citing-year endpoint comparison.
+SELECT object_universe,object_type,citation_age,
+ MAX(IF(cohort_year=2000,ROUND(age_specific_cce,4),NULL)) AS cce_2000,
+ MAX(IF(cohort_year=2015,ROUND(age_specific_cce,4),NULL)) AS cce_2015,
+ ROUND(100*(SAFE_DIVIDE(MAX(IF(cohort_year=2015,age_specific_cce,NULL)),
+                         MAX(IF(cohort_year=2000,age_specific_cce,NULL)))-1),2)
+ AS pct_change,
+ MIN(n_subfields) AS min_subfields,MAX(n_subfields) AS max_subfields
+FROM `aiwriting-488923.schcom.obj4_citingyear_standardized`
+WHERE universe='CWTS_Core_Fixed26'
+GROUP BY 1,2,3 ORDER BY 1,2,3;
+
+-- REPORT 2: preprint supply/incidence/intensity decomposition, matched cohorts.
+SELECT object_universe,universe,citation_window,object_type,
+ ROUND(supply_change_pct,2) AS supply_pct,
+ ROUND(incidence_change_pct,2) AS incidence_pct,
+ ROUND(conditional_intensity_change_pct,2) AS intensity_among_cited_pct,
+ ROUND(citation_count_change_pct,2) AS total_citations_pct,
+ ROUND(identity_error,10) AS identity_error
+FROM `aiwriting-488923.schcom.obj4_preprint_change_decomposition`
+WHERE universe='CWTS_Core_Fixed26' AND object_type='preprint'
+ORDER BY object_universe,citation_window;
+
+-- REPORT 3: full preprint series for the 5-year window, including recent cohorts.
+SELECT object_universe,universe,cohort_year,n_objects,n_citations,
+ ROUND(100*incidence,2) AS pct_preprints_cited,
+ ROUND(citations_per_cited_object,3) AS citations_per_cited_preprint,
+ ROUND(citations_per_indexed_object,3) AS citations_per_indexed_preprint
+FROM `aiwriting-488923.schcom.obj4_preprint_components`
+WHERE object_type='preprint' AND citation_window=5
+ AND universe='CWTS_Core_Fixed26'
+ORDER BY object_universe,cohort_year;
+
+
+-- FIGURE 4: conservative preprint/article version diagnostic
+-- Run stages sequentially. Stage 1 scans raw OpenAlex works once.
+-- This is a candidate-linkage sensitivity analysis, NOT verified version linkage.
+
+-- 1. Metadata for NON-XPAC preprints and articles, 2000-2024.
+-- Keep only IDs already in the analytical cohort population.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.obj4_version_metadata`
+CLUSTER BY object_type, title_key, first_author_id AS
+SELECT
+  w.id AS work_id,
+  w.publication_year AS cohort_year,
+  LOWER(TRIM(w.type)) AS object_type,
+  w.title AS original_title,
+  REGEXP_REPLACE(LOWER(NORMALIZE(TRIM(COALESCE(w.title,'')), NFKC)),r'[^\p{L}\p{N}]','') AS title_key,
+  w.authorships[SAFE_OFFSET(0)].author.id AS first_author_id,
+  NULLIF(REGEXP_REPLACE(LOWER(TRIM(COALESCE(w.doi,''))),r'^https?://(dx\.)?doi\.org/',''),'') AS doi_key
+FROM `subugoe-collaborative.openalex_walden.works` w
+JOIN `aiwriting-488923.schcom.obj4_eligible` e ON w.id=e.work_id
+WHERE w.publication_year BETWEEN 2000 AND 2024
+  AND LOWER(TRIM(w.type)) IN ('article','preprint')
+  AND NOT COALESCE(w.is_xpac,FALSE)
+  AND NOT COALESCE(w.is_paratext,FALSE);
+
+-- 2. Strict candidate pairs: exact normalized title AND same first-author OpenAlex ID.
+-- Allow article publication from preprint year through four years later.
+-- Keep all candidates; do NOT force a single match by arbitrary ranking.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.obj4_version_candidates` AS
+SELECT
+  p.work_id AS preprint_id, p.cohort_year AS preprint_year,
+  a.work_id AS article_id, a.cohort_year AS article_year,
+  p.original_title AS preprint_title, a.original_title AS article_title,
+  p.first_author_id,
+  p.doi_key AS preprint_doi, a.doi_key AS article_doi,
+  IF(p.doi_key IS NOT NULL AND p.doi_key=a.doi_key,TRUE,FALSE) AS same_doi
+FROM `aiwriting-488923.schcom.obj4_version_metadata` p
+JOIN `aiwriting-488923.schcom.obj4_version_metadata` a
+  ON p.title_key=a.title_key AND p.first_author_id=a.first_author_id
+ AND a.cohort_year BETWEEN p.cohort_year AND p.cohort_year+4
+WHERE p.object_type='preprint' AND a.object_type='article'
+  AND p.work_id!=a.work_id
+  AND p.first_author_id IS NOT NULL
+  AND LENGTH(p.title_key)>=35;
+
+-- 3. One-to-one candidate matches only. Others are ambiguous and excluded.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.obj4_version_unique_pairs` AS
+WITH counts AS (
+ SELECT *,
+ COUNT(*) OVER(PARTITION BY preprint_id) AS articles_per_preprint,
+ COUNT(*) OVER(PARTITION BY article_id) AS preprints_per_article
+ FROM `aiwriting-488923.schcom.obj4_version_candidates`
+)
+SELECT * EXCEPT(articles_per_preprint,preprints_per_article)
+FROM counts
+WHERE articles_per_preprint=1 AND preprints_per_article=1;
+
+-- 4. Five-year incoming journal citations to BOTH records, measured relative
+-- to the preprint publication year (NOT the article publication year).
+-- Existing obj4_incoming_edges contains only ages 1-10 relative to EACH object's
+-- own publication year, so it CANNOT capture all article citations on the
+-- preprint's clock. Use citing-paper links from the existing reference_edges,
+-- restricted to the small matched ID set. This scans edges once.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.obj4_version_pair_citations` AS
+WITH targets AS (
+ SELECT preprint_id,article_id,preprint_year,
+        preprint_id AS target_id,'preprint' AS target_version
+ FROM `aiwriting-488923.schcom.obj4_version_unique_pairs`
+ UNION ALL
+ SELECT preprint_id,article_id,preprint_year,
+        article_id AS target_id,'article' AS target_version
+ FROM `aiwriting-488923.schcom.obj4_version_unique_pairs`
+), memberships AS (
+ SELECT DISTINCT work_id,pub_year,universe
+ FROM `aiwriting-488923.schcom.obj4_citing_membership`
+), links AS (
+ SELECT DISTINCT t.preprint_id,t.article_id,t.preprint_year,t.target_version,
+        m.universe,e.work_id AS citing_work_id,e.pub_year
+ FROM targets t
+ JOIN `aiwriting-488923.schcom.reference_edges` e
+   ON e.cited_work_id=t.target_id
+  AND e.pub_year BETWEEN t.preprint_year+1 AND t.preprint_year+5
+ JOIN memberships m ON m.work_id=e.work_id AND m.pub_year=e.pub_year
+)
+SELECT preprint_id,article_id,preprint_year,universe,
+ COUNTIF(target_version='preprint') AS citations_to_preprint,
+ COUNTIF(target_version='article') AS citations_to_article,
+ COUNT(DISTINCT IF(target_version='preprint',citing_work_id,NULL)) AS papers_citing_preprint,
+ COUNT(DISTINCT IF(target_version='article',citing_work_id,NULL)) AS papers_citing_article,
+ COUNT(DISTINCT citing_work_id) AS papers_citing_either
+FROM links
+GROUP BY preprint_id,article_id,preprint_year,universe;
+
+-- 5. Complete zero-citation pairs; preserve denominator and match prevalence.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.obj4_version_pair_panel` AS
+WITH universes AS (
+ SELECT universe FROM UNNEST(['All','CWTS_Core','CWTS_Core_Fixed26']) AS universe
+)
+SELECT p.*,u.universe,
+ COALESCE(c.citations_to_preprint,0) AS citations_to_preprint,
+ COALESCE(c.citations_to_article,0) AS citations_to_article,
+ COALESCE(c.papers_citing_either,0) AS papers_citing_either,
+ SAFE_DIVIDE(COALESCE(c.citations_to_article,0),
+  COALESCE(c.citations_to_preprint,0)+COALESCE(c.citations_to_article,0)) AS article_version_share
+FROM `aiwriting-488923.schcom.obj4_version_unique_pairs` p
+CROSS JOIN universes u
+LEFT JOIN `aiwriting-488923.schcom.obj4_version_pair_citations` c
+ ON p.preprint_id=c.preprint_id AND p.article_id=c.article_id
+ AND p.preprint_year=c.preprint_year AND u.universe=c.universe
+WHERE p.preprint_year<=2020;
+
+-- 6. Primary diagnostics, with matched fraction relative to ALL indexed preprints.
+WITH preprint_supply AS (
+ SELECT cohort_year,COUNT(*) AS all_indexed_preprints
+ FROM `aiwriting-488923.schcom.obj4_eligible`
+ WHERE object_type='preprint' AND cohort_year IN (2000,2005,2010,2015,2020)
+ GROUP BY cohort_year
+), paired AS (
+ SELECT preprint_year AS cohort_year,universe,
+ COUNT(*) AS unique_candidate_pairs,
+ COUNTIF(citations_to_preprint+citations_to_article>0) AS pairs_with_any_citations,
+ SUM(citations_to_preprint) AS direct_preprint_citations,
+ SUM(citations_to_article) AS counterpart_article_citations
+ FROM `aiwriting-488923.schcom.obj4_version_pair_panel`
+ WHERE preprint_year IN (2000,2005,2010,2015,2020)
+ GROUP BY 1,2
+)
+SELECT p.*,s.all_indexed_preprints,
+ ROUND(100*SAFE_DIVIDE(p.unique_candidate_pairs,s.all_indexed_preprints),2) AS pct_preprints_with_unique_candidate,
+ ROUND(100*SAFE_DIVIDE(p.counterpart_article_citations,
+   p.direct_preprint_citations+p.counterpart_article_citations),2) AS pct_pair_citations_to_article
+FROM paired p JOIN preprint_supply s USING(cohort_year)
+ORDER BY universe,cohort_year;
+
+-- 7. Manual audit sample: review matches before calling them true versions.
+SELECT preprint_year,preprint_id,article_id,preprint_title,article_title,
+       preprint_doi,article_doi,same_doi
+FROM `aiwriting-488923.schcom.obj4_version_unique_pairs`
+WHERE preprint_year IN (2000,2005,2010,2015,2020)
+ORDER BY FARM_FINGERPRINT(CONCAT(preprint_id,article_id))
+LIMIT 50;
+
+
+-- FIGURE 4: POST-PUBLICATION PREPRINT/JOURNAL CITATION ALLOCATION
+-- BigQuery Standard SQL. Run all statements in order.
+-- Reuses strict one-to-one candidate pairs and existing citing memberships.
+-- Scans reference_edges ONCE to recover citation calendar years.
+-- Preprint cohort years 2000-2020; citation calendar years <=2025.
+-- Publication dates available only as years in pair table: same-year
+-- journal citations are excluded conservatively.
+
+-- A. Filter pairs: journal published 0-4 years after preprint,
+-- distinct DOIs when both known. Shared DOI indicates duplicate representation.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.obj4_version_post_pairs` AS
+SELECT
+  preprint_id, article_id, preprint_year, article_year,
+  article_year-preprint_year AS publication_lag,
+  preprint_doi, article_doi, same_doi
+FROM `aiwriting-488923.schcom.obj4_version_unique_pairs`
+WHERE preprint_year BETWEEN 2000 AND 2020
+  AND article_year BETWEEN preprint_year AND preprint_year+4
+  AND NOT same_doi;
+
+ASSERT (
+  SELECT COUNT(*) = COUNT(DISTINCT preprint_id)
+    AND COUNT(*) = COUNT(DISTINCT article_id)
+  FROM `aiwriting-488923.schcom.obj4_version_post_pairs`
+) AS 'Candidate pairs are not one-to-one';
+
+-- B. Recover citations to either record in the SAME calendar-year interval.
+-- A common 3-year window after the article publication year allows all
+-- 2000-2020 preprint cohorts (article_year<=2024; through 2025 only
+-- articles published <=2022 have 3 full years). We retain both
+-- 1-, 2-, and 3-year post-article windows where fully observed.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.obj4_version_post_links`
+PARTITION BY RANGE_BUCKET(article_year, GENERATE_ARRAY(2000, 2026, 1))
+CLUSTER BY preprint_id, universe AS
+WITH targets AS (
+  SELECT preprint_id, article_id, preprint_year, article_year,
+         publication_lag, preprint_id AS target_id,
+         'preprint' AS target_version
+  FROM `aiwriting-488923.schcom.obj4_version_post_pairs`
+  UNION ALL
+  SELECT preprint_id, article_id, preprint_year, article_year,
+         publication_lag, article_id AS target_id,
+         'article' AS target_version
+  FROM `aiwriting-488923.schcom.obj4_version_post_pairs`
+), citing AS (
+  SELECT DISTINCT work_id, pub_year, universe
+  FROM `aiwriting-488923.schcom.obj4_citing_membership`
+  WHERE pub_year BETWEEN 2001 AND 2025
+)
+SELECT DISTINCT
+  t.preprint_id, t.article_id, t.preprint_year, t.article_year,
+  t.publication_lag, t.target_version,
+  e.work_id AS citing_work_id, e.pub_year AS citing_year,
+  e.pub_year-t.article_year AS post_article_age,
+  m.universe
+FROM targets t
+JOIN `aiwriting-488923.schcom.reference_edges` e
+  ON e.cited_work_id=t.target_id
+ AND e.pub_year BETWEEN t.article_year+1 AND LEAST(t.article_year+3,2025)
+JOIN citing m
+  ON m.work_id=e.work_id AND m.pub_year=e.pub_year
+WHERE e.pub_year BETWEEN 2001 AND 2025;
+
+-- C. Pair-level, exposure-matched outcomes, retaining zero-cited pairs.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.obj4_version_post_pair_panel` AS
+WITH windows AS (
+  SELECT w AS post_window FROM UNNEST([1,2,3]) AS w
+), universes AS (
+  SELECT universe FROM UNNEST(['All','CWTS_Core','CWTS_Core_Fixed26']) AS universe
+), grid AS (
+  SELECT p.*,w.post_window,u.universe
+  FROM `aiwriting-488923.schcom.obj4_version_post_pairs` p
+  CROSS JOIN windows w
+  CROSS JOIN universes u
+  WHERE p.article_year+w.post_window<=2025
+), counts AS (
+  SELECT preprint_id,article_id,universe,post_window,
+    COUNTIF(target_version='preprint') AS preprint_citations,
+    COUNTIF(target_version='article') AS article_citations,
+    COUNT(DISTINCT IF(target_version='preprint',citing_work_id,NULL)) AS papers_citing_preprint,
+    COUNT(DISTINCT IF(target_version='article',citing_work_id,NULL)) AS papers_citing_article,
+    COUNT(DISTINCT citing_work_id) AS papers_citing_either
+  FROM `aiwriting-488923.schcom.obj4_version_post_links`
+  CROSS JOIN UNNEST([1,2,3]) AS post_window
+  WHERE post_article_age<=post_window
+  GROUP BY preprint_id,article_id,universe,post_window
+)
+SELECT g.*,
+  COALESCE(c.preprint_citations,0) AS preprint_citations,
+  COALESCE(c.article_citations,0) AS article_citations,
+  COALESCE(c.papers_citing_preprint,0) AS papers_citing_preprint,
+  COALESCE(c.papers_citing_article,0) AS papers_citing_article,
+  COALESCE(c.papers_citing_either,0) AS papers_citing_either,
+  SAFE_DIVIDE(COALESCE(c.article_citations,0),
+    COALESCE(c.article_citations,0)+COALESCE(c.preprint_citations,0)) AS article_share
+FROM grid g
+LEFT JOIN counts c
+  USING(preprint_id,article_id,universe,post_window);
+
+-- D. Summary by preprint cohort, journal-publication lag, and window.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.obj4_version_post_summary` AS
+SELECT
+  universe,post_window,preprint_year,publication_lag,
+  COUNT(*) AS n_pairs,
+  COUNTIF(preprint_citations+article_citations>0) AS n_pairs_cited,
+  SUM(preprint_citations) AS preprint_citations,
+  SUM(article_citations) AS article_citations,
+  ROUND(100*SAFE_DIVIDE(SUM(article_citations),
+    SUM(article_citations)+SUM(preprint_citations)),2) AS article_citation_share_pct,
+  ROUND(100*AVG(IF(preprint_citations+article_citations>0,
+    SAFE_DIVIDE(article_citations,article_citations+preprint_citations),NULL)),2)
+    AS mean_cited_pair_article_share_pct,
+  ROUND(100*SAFE_DIVIDE(COUNTIF(preprint_citations>0),COUNT(*)),2)
+    AS pct_pairs_with_postpublication_preprint_citation,
+  ROUND(100*SAFE_DIVIDE(COUNTIF(article_citations>0),COUNT(*)),2)
+    AS pct_pairs_with_postpublication_article_citation
+FROM `aiwriting-488923.schcom.obj4_version_post_pair_panel`
+GROUP BY universe,post_window,preprint_year,publication_lag;
+
+-- E. Validation: pair-level exposure and monotonic cumulative counts.
+ASSERT (
+  SELECT COUNTIF(article_year+post_window>2025 OR preprint_citations<0
+     OR article_citations<0 OR papers_citing_either<0)>0
+  FROM `aiwriting-488923.schcom.obj4_version_post_pair_panel`
+) = FALSE AS 'Invalid exposure or negative counts';
+
+ASSERT (
+  WITH t AS (
+    SELECT *, LAG(preprint_citations) OVER(
+      PARTITION BY preprint_id,universe ORDER BY post_window) AS prior_pre,
+      LAG(article_citations) OVER(
+      PARTITION BY preprint_id,universe ORDER BY post_window) AS prior_art
+    FROM `aiwriting-488923.schcom.obj4_version_post_pair_panel`
+  )
+  SELECT COUNTIF(preprint_citations<prior_pre OR article_citations<prior_art)=0
+  FROM t
+) AS 'Cumulative counts decreased';
+
+-- F. Primary output: cohorts with identical 3-year post-journal follow-up.
+SELECT universe,preprint_year,post_window,
+  SUM(n_pairs) AS n_pairs,
+  SUM(n_pairs_cited) AS n_pairs_cited,
+  SUM(preprint_citations) AS preprint_citations,
+  SUM(article_citations) AS article_citations,
+  ROUND(100*SAFE_DIVIDE(SUM(article_citations),
+    SUM(article_citations)+SUM(preprint_citations)),2) AS article_share_pct
+FROM `aiwriting-488923.schcom.obj4_version_post_summary`
+WHERE universe='CWTS_Core_Fixed26'
+  AND preprint_year IN (2000,2005,2010,2015,2020)
+GROUP BY universe,preprint_year,post_window
+ORDER BY preprint_year,post_window;
+
+-- G. Lag-specific diagnostic, using 1-year exposure available for most pairs.
+SELECT preprint_year,publication_lag,n_pairs,n_pairs_cited,
+  preprint_citations,article_citations,article_citation_share_pct,
+  pct_pairs_with_postpublication_preprint_citation,
+  pct_pairs_with_postpublication_article_citation
+FROM `aiwriting-488923.schcom.obj4_version_post_summary`
+WHERE universe='CWTS_Core_Fixed26' AND post_window=1
+  AND preprint_year IN (2000,2005,2010,2015,2020)
+ORDER BY preprint_year,publication_lag;
+
+
