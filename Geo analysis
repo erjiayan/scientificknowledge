@@ -1,0 +1,1956 @@
+-- FIGURE 5 | Geography backbone, PILOT FIRST
+-- BigQuery Standard SQL. Execute as a multi-statement script.
+-- Inputs verified from supplied schema: works.authorships[].countries,
+-- works.language, works.primary_topic.subfield.id, works.is_xpac,
+-- paper_metrics, source_panel, reference_edges.
+-- IMPORTANT: start with the 2005/2015/2025 pilot. To run annually,
+-- replace [2005,2015,2025] below with GENERATE_ARRAY(2005,2025).
+-- All country weights are author-fractional, with unknown mass retained.
+-- Thresholds 25%/50% are renormalized only among qualifying countries.
+-- Cited universe: non-XPAC non-paratext journal articles, English OR
+-- other languages (cited language unrestricted). Citing language = en.
+-- Citation age 1-5, field/age/year matched. No pseudo-random null draws.
+
+DECLARE start_year INT64 DEFAULT 2000;
+DECLARE end_year INT64 DEFAULT 2025;
+DECLARE min_known_share FLOAT64 DEFAULT 0.0;
+
+-- 1. Deduplicated citing journal membership. Do not presume all citing
+-- works are English: join the OpenAlex works metadata below.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_citing_membership`
+CLUSTER BY work_id, pub_year AS
+WITH sources AS (
+ SELECT source_id, LOGICAL_OR(COALESCE(in_panel_26,FALSE)) fixed26
+ FROM `aiwriting-488923.schcom.source_panel` GROUP BY source_id
+), papers AS (
+ SELECT p.work_id,p.pub_year,
+  LOGICAL_OR(COALESCE(p.is_cwts_core,FALSE)) core,
+  LOGICAL_OR(COALESCE(p.is_cwts_core,FALSE) AND COALESCE(s.fixed26,FALSE)) fixed26
+ FROM `aiwriting-488923.schcom.paper_metrics` p
+ LEFT JOIN sources s ON p.source_id=s.source_id
+ WHERE pub_year BETWEEN start_year AND end_year
+ GROUP BY 1,2
+)
+SELECT work_id,pub_year,universe FROM papers,
+UNNEST(ARRAY_CONCAT(['All'],IF(core,['CWTS_Core'],ARRAY<STRING>[]),
+ IF(fixed26,['CWTS_Core_Fixed26'],ARRAY<STRING>[]))) universe;
+
+-- 2. Work-level geographic metadata for BOTH sides, including uncited
+-- eligible objects. Scan works ONCE. We use 2000-2025 so the same
+-- metadata extract can be reused for all pilot citing years.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_work_metadata`
+PARTITION BY RANGE_BUCKET(pub_year,GENERATE_ARRAY(2000,2027,1))
+CLUSTER BY work_id AS
+SELECT id AS work_id, publication_year AS pub_year,
+ LOWER(TRIM(language)) AS language, LOWER(TRIM(type)) AS object_type,
+ COALESCE(is_xpac,FALSE) AS is_xpac,
+ COALESCE(is_paratext,FALSE) AS is_paratext,
+ COALESCE(primary_topic.subfield.id,'UNKNOWN') AS subfield_id,
+ COALESCE(primary_location.source.id,'UNKNOWN') AS source_id,
+ ARRAY_LENGTH(authorships) AS n_authors,
+ -- A country list for each author, retaining unknown affiliations.
+ ARRAY(SELECT AS STRUCT
+   ARRAY(SELECT DISTINCT UPPER(TRIM(c)) AS country
+         FROM UNNEST(a.countries) c
+         WHERE c IS NOT NULL AND REGEXP_CONTAINS(UPPER(TRIM(c)),r'^[A-Z]{2}$')) countries
+   FROM UNNEST(authorships) a) AS author_countries
+FROM `subugoe-collaborative.openalex_walden.works`
+WHERE publication_year BETWEEN 2000 AND 2025 AND id IS NOT NULL;
+
+ASSERT (SELECT COUNT(*)=COUNT(DISTINCT work_id)
+ FROM `aiwriting-488923.schcom.geo5_work_metadata`)
+ AS 'Duplicate work_id in works extraction';
+
+-- 3. Country fractions: each author contributes 1/n_authors, split
+-- equally among that author's distinct known countries. Missing
+-- authorship countries are NOT reassigned to known countries.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_work_country`
+CLUSTER BY work_id, country AS
+WITH author_rows AS (
+ SELECT m.work_id,m.pub_year,m.n_authors, a.countries
+ FROM `aiwriting-488923.schcom.geo5_work_metadata` m,
+ UNNEST(m.author_countries) a
+ WHERE m.n_authors>0
+), country_rows AS (
+ SELECT work_id,pub_year,country,
+  SAFE_DIVIDE(1.0,n_authors*ARRAY_LENGTH(countries)) AS weight
+ FROM author_rows,UNNEST(countries) country
+)
+SELECT work_id,pub_year,country,SUM(weight) AS fractional_weight
+FROM country_rows GROUP BY 1,2,3;
+
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_work_coverage`
+CLUSTER BY work_id AS
+SELECT m.work_id,m.pub_year,m.language,m.object_type,m.subfield_id,m.source_id,
+ m.n_authors,
+ COALESCE(SUM(w.fractional_weight),0) AS known_mass,
+ GREATEST(0,1-COALESCE(SUM(w.fractional_weight),0)) AS unknown_mass,
+ COUNTIF(w.country IS NOT NULL) AS n_countries,
+ m.n_authors>=100 AS potentially_truncated_authorship
+FROM `aiwriting-488923.schcom.geo5_work_metadata` m
+LEFT JOIN `aiwriting-488923.schcom.geo5_work_country` w USING(work_id,pub_year)
+GROUP BY 1,2,3,4,5,6,7;
+
+ASSERT (SELECT COUNTIF(known_mass>1.000001 OR known_mass<0 OR unknown_mass<0)>0
+ FROM `aiwriting-488923.schcom.geo5_work_coverage`)=FALSE
+ AS 'Invalid author-fractional mass';
+
+-- 4. Three alternative attribution rules, with no-qualifier works
+-- explicitly absent from geo5_weights but tracked by coverage table.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_weights`
+CLUSTER BY work_id, scheme, country AS
+WITH candidates AS (
+ SELECT work_id,pub_year,country,fractional_weight,
+ scheme,threshold
+ FROM `aiwriting-488923.schcom.geo5_work_country`,
+ UNNEST([STRUCT('fractional' AS scheme,0.0 AS threshold),
+         STRUCT('auth25' AS scheme,0.25 AS threshold),
+         STRUCT('auth50' AS scheme,0.50 AS threshold)])
+ WHERE fractional_weight+1e-12>=threshold
+), totals AS (
+ SELECT *,SUM(fractional_weight) OVER(PARTITION BY work_id,scheme) retained_mass
+ FROM candidates
+)
+SELECT work_id,pub_year,country,scheme,
+ SAFE_DIVIDE(fractional_weight,retained_mass) AS weight,
+ retained_mass
+FROM totals WHERE retained_mass>0;
+
+-- 5. English citing articles; eligible cited article denominator.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_citing`
+CLUSTER BY work_id, universe AS
+SELECT c.work_id,c.pub_year,c.universe,m.subfield_id,m.source_id
+FROM `aiwriting-488923.schcom.geo5_citing_membership` c
+JOIN `aiwriting-488923.schcom.geo5_work_metadata` m USING(work_id,pub_year)
+WHERE m.language='en' AND m.object_type='article'
+ AND NOT m.is_xpac AND NOT m.is_paratext;
+
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_citable`
+CLUSTER BY work_id, pub_year AS
+SELECT work_id,pub_year,subfield_id,source_id
+FROM `aiwriting-488923.schcom.geo5_work_metadata`
+WHERE object_type='article' AND NOT is_xpac AND NOT is_paratext
+ AND pub_year BETWEEN 2000 AND 2024 AND subfield_id!='UNKNOWN';
+
+-- 6. Geographic opportunity shares from ALL eligible cited works,
+-- including uncited ones. Work weights sum to one among represented
+-- countries for each scheme; missing coverage is separately audited.
+-- Country pool is conditioned on classifiable geography. This is a
+-- conditional estimand, not proof of complete global indexing.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_opportunities`
+CLUSTER BY scheme,pub_year,subfield_id,country AS
+WITH eligible AS (
+ SELECT d.pub_year,d.subfield_id,w.scheme,w.country,w.weight
+ FROM `aiwriting-488923.schcom.geo5_citable` d
+ JOIN `aiwriting-488923.schcom.geo5_weights` w USING(work_id,pub_year)
+)
+SELECT scheme,pub_year,subfield_id,country,
+ SUM(weight) AS country_supply,
+ SUM(SUM(weight)) OVER(PARTITION BY scheme,pub_year,subfield_id) AS known_supply,
+ SAFE_DIVIDE(SUM(weight),SUM(SUM(weight)) OVER(
+  PARTITION BY scheme,pub_year,subfield_id)) AS opportunity_share
+FROM eligible GROUP BY 1,2,3,4;
+
+-- 7. Scan reference_edges ONCE, and restrict to eligible cited works.
+-- A citing paper can contribute to 3 nested journal universes.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_edges`
+PARTITION BY RANGE_BUCKET(citing_year,GENERATE_ARRAY(2005,2027,1))
+CLUSTER BY citing_work_id,cited_work_id AS
+SELECT DISTINCT c.universe,c.work_id AS citing_work_id,
+ c.pub_year AS citing_year,c.subfield_id AS citing_subfield,
+ d.work_id AS cited_work_id,d.pub_year AS cited_year,
+ d.subfield_id AS cited_subfield,c.pub_year-d.pub_year AS citation_age
+FROM `aiwriting-488923.schcom.reference_edges` e
+JOIN `aiwriting-488923.schcom.geo5_citing` c
+ ON e.work_id=c.work_id AND e.pub_year=c.pub_year
+JOIN `aiwriting-488923.schcom.geo5_citable` d
+ ON e.cited_work_id=d.work_id
+ AND d.pub_year BETWEEN c.pub_year-5 AND c.pub_year-1
+WHERE e.pub_year BETWEEN start_year AND end_year;
+
+-- 8. Scheme-specific observed flows. All citing and cited works must
+-- have a qualifying country; we audit excluded edges separately.
+-- Fractional pair contributions sum to 1 per eligible citation edge.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_flow_cells`
+CLUSTER BY universe,scheme,citing_year,cited_subfield AS
+SELECT e.universe,e.citing_year,e.cited_year,e.citation_age,
+ e.citing_subfield,e.cited_subfield,
+ o.scheme,o.country AS origin_country,d.country AS destination_country,
+ SUM(o.weight*d.weight) AS observed
+FROM `aiwriting-488923.schcom.geo5_edges` e
+JOIN `aiwriting-488923.schcom.geo5_weights` o
+ ON e.citing_work_id=o.work_id
+JOIN `aiwriting-488923.schcom.geo5_weights` d
+ ON e.cited_work_id=d.work_id AND o.scheme=d.scheme
+GROUP BY 1,2,3,4,5,6,7,8,9;
+
+-- 9. Opportunity null: keep the origin's observed reference-slot
+-- distribution by cited subfield and age, but draw destinations from
+-- eligible indexed citable supply in the same cited cohort/subfield.
+-- Excludes unmatched-geography edges from BOTH observed and expected.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_expected_opportunity`
+CLUSTER BY universe,scheme,citing_year,cited_subfield AS
+WITH slots AS (
+ SELECT universe,scheme,citing_year,cited_year,citation_age,
+  citing_subfield,cited_subfield,origin_country,
+  SUM(observed) AS n_slots
+ FROM `aiwriting-488923.schcom.geo5_flow_cells`
+ GROUP BY 1,2,3,4,5,6,7,8
+)
+SELECT s.universe,s.scheme,s.citing_year,s.cited_year,s.citation_age,
+ s.citing_subfield,s.cited_subfield,s.origin_country,
+ q.country AS destination_country,
+ SUM(s.n_slots*q.opportunity_share) AS expected
+FROM slots s
+JOIN `aiwriting-488923.schcom.geo5_opportunities` q
+ ON s.scheme=q.scheme AND s.cited_year=q.pub_year
+ AND s.cited_subfield=q.subfield_id
+GROUP BY 1,2,3,4,5,6,7,8,9;
+
+-- 10. Marginal-preserving mixing null, conditional on cited
+-- subfield/year/age AND citing subfield, to avoid spurious
+-- geographical affinities driven by research specialization.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_expected_mixing`
+CLUSTER BY universe,scheme,citing_year,cited_subfield AS
+WITH origin AS (
+ SELECT universe,scheme,citing_year,cited_year,citation_age,
+ citing_subfield,cited_subfield,origin_country,SUM(observed) AS o
+ FROM `aiwriting-488923.schcom.geo5_flow_cells`
+ GROUP BY 1,2,3,4,5,6,7,8
+), destination AS (
+ SELECT universe,scheme,citing_year,cited_year,citation_age,
+ citing_subfield,cited_subfield,destination_country,SUM(observed) AS d
+ FROM `aiwriting-488923.schcom.geo5_flow_cells`
+ GROUP BY 1,2,3,4,5,6,7,8
+), totals AS (
+ SELECT universe,scheme,citing_year,cited_year,citation_age,
+ citing_subfield,cited_subfield,SUM(observed) AS n
+ FROM `aiwriting-488923.schcom.geo5_flow_cells`
+ GROUP BY 1,2,3,4,5,6,7
+)
+SELECT o.universe,o.scheme,o.citing_year,o.cited_year,o.citation_age,
+ o.citing_subfield,o.cited_subfield,o.origin_country,
+ d.destination_country,SUM(SAFE_DIVIDE(o.o*d.d,t.n)) AS expected
+FROM origin o JOIN destination d USING(universe,scheme,citing_year,cited_year,
+ citation_age,citing_subfield,cited_subfield)
+JOIN totals t USING(universe,scheme,citing_year,cited_year,citation_age,
+ citing_subfield,cited_subfield)
+GROUP BY 1,2,3,4,5,6,7,8,9;
+
+-- 11. Compact audit: geographic eligibility by publication year,
+-- citing language, type, and scheme. This is NOT a complete coverage
+-- assessment against publications missing from OpenAlex.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_coverage_audit` AS
+WITH qualified AS (
+ SELECT work_id,scheme,MAX(retained_mass) AS retained_mass
+ FROM `aiwriting-488923.schcom.geo5_weights` GROUP BY 1,2
+)
+SELECT c.pub_year,c.language,c.object_type,q.scheme,
+ COUNT(*) AS n_works,COUNTIF(q.work_id IS NOT NULL) AS n_qualified,
+ AVG(c.known_mass) AS mean_known_author_mass,
+ COUNTIF(c.potentially_truncated_authorship) AS n_authorships_ge100
+FROM `aiwriting-488923.schcom.geo5_work_coverage` c
+CROSS JOIN UNNEST(['fractional','auth25','auth50']) AS scheme
+LEFT JOIN qualified q ON c.work_id=q.work_id AND q.scheme=scheme
+WHERE c.pub_year BETWEEN 2000 AND 2025
+ AND c.object_type='article'
+GROUP BY 1,2,3,4;
+
+-- 12. Key reconciliations. Opportunity and mixing expected totals
+-- must equal observed eligible citation mass by universe/scheme/year.
+WITH observed AS (
+ SELECT universe,scheme,citing_year,SUM(observed) n
+ FROM `aiwriting-488923.schcom.geo5_flow_cells` GROUP BY 1,2,3
+), opportunity AS (
+ SELECT universe,scheme,citing_year,SUM(expected) n
+ FROM `aiwriting-488923.schcom.geo5_expected_opportunity` GROUP BY 1,2,3
+), mixing AS (
+ SELECT universe,scheme,citing_year,SUM(expected) n
+ FROM `aiwriting-488923.schcom.geo5_expected_mixing` GROUP BY 1,2,3
+)
+SELECT o.universe,o.scheme,o.citing_year,o.n observed_mass,
+ q.n opportunity_expected_mass,m.n mixing_expected_mass,
+ ABS(o.n-q.n) opportunity_error,ABS(o.n-m.n) mixing_error
+FROM observed o JOIN opportunity q USING(universe,scheme,citing_year)
+JOIN mixing m USING(universe,scheme,citing_year)
+ORDER BY 1,2,3;
+
+
+
+-- ============================================================
+-- FIGURE 5: FOREIGN-CONDITIONAL RECOGNITION NULL
+-- PILOT: Fixed26, fractional attribution, 2005/2015/2025
+--
+-- No scan of OpenAlex works or reference_edges.
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.geo5_foreign_conditional_pilot`
+AS
+
+WITH observed AS (
+  SELECT
+    citing_year,
+    cited_year,
+    citation_age,
+    citing_subfield,
+    cited_subfield,
+    origin_country,
+
+    SUM(
+      IF(
+        origin_country != destination_country,
+        observed,
+        0
+      )
+    ) AS observed_foreign
+
+  FROM `aiwriting-488923.schcom.geo5_flow_cells`
+
+  WHERE universe = 'CWTS_Core_Fixed26'
+    AND scheme = 'fractional'
+
+  GROUP BY 1,2,3,4,5,6
+),
+
+expected AS (
+  SELECT
+    citing_year,
+    cited_year,
+    citation_age,
+    citing_subfield,
+    cited_subfield,
+    origin_country,
+
+    SUM(
+      IF(
+        origin_country != destination_country,
+        expected,
+        0
+      )
+    ) AS expected_foreign
+
+  FROM
+    `aiwriting-488923.schcom.geo5_expected_opportunity`
+
+  WHERE universe = 'CWTS_Core_Fixed26'
+    AND scheme = 'fractional'
+
+  GROUP BY 1,2,3,4,5,6
+),
+
+observed_country AS (
+  SELECT
+    citing_year,
+    destination_country AS country,
+
+    SUM(observed) AS observed_external
+
+  FROM `aiwriting-488923.schcom.geo5_flow_cells`
+
+  WHERE universe = 'CWTS_Core_Fixed26'
+    AND scheme = 'fractional'
+    AND origin_country != destination_country
+
+  GROUP BY 1,2
+),
+
+expected_country AS (
+  SELECT
+    e.citing_year,
+    e.destination_country AS country,
+
+    SUM(
+      e.expected *
+      SAFE_DIVIDE(
+        o.observed_foreign,
+        x.expected_foreign
+      )
+    ) AS expected_external
+
+  FROM
+    `aiwriting-488923.schcom.geo5_expected_opportunity` e
+
+  JOIN observed o
+    USING (
+      citing_year,
+      cited_year,
+      citation_age,
+      citing_subfield,
+      cited_subfield,
+      origin_country
+    )
+
+  JOIN expected x
+    USING (
+      citing_year,
+      cited_year,
+      citation_age,
+      citing_subfield,
+      cited_subfield,
+      origin_country
+    )
+
+  WHERE e.universe = 'CWTS_Core_Fixed26'
+    AND e.scheme = 'fractional'
+    AND e.origin_country != e.destination_country
+    AND x.expected_foreign > 0
+
+  GROUP BY 1,2
+)
+
+SELECT
+  COALESCE(o.citing_year, e.citing_year) AS citing_year,
+  COALESCE(o.country, e.country) AS country,
+
+  COALESCE(o.observed_external, 0)
+    AS observed_external,
+
+  COALESCE(e.expected_external, 0)
+    AS expected_external,
+
+  SAFE_DIVIDE(
+    o.observed_external,
+    e.expected_external
+  ) AS recognition_ratio,
+
+  CASE
+    WHEN o.observed_external > 0
+     AND e.expected_external > 0
+    THEN LOG(
+      o.observed_external / e.expected_external,
+      2
+    )
+  END AS log2_recognition
+
+FROM observed_country o
+
+FULL OUTER JOIN expected_country e
+  USING (citing_year, country);
+
+-- Verify that foreign observed and expected totals match.
+SELECT
+  citing_year,
+
+  ROUND(SUM(observed_external), 2)
+    AS observed_external,
+
+  ROUND(SUM(expected_external), 2)
+    AS expected_external,
+
+  ROUND(
+    SUM(observed_external)
+      - SUM(expected_external), 5
+  ) AS difference
+
+FROM
+  `aiwriting-488923.schcom.geo5_foreign_conditional_pilot`
+
+GROUP BY citing_year
+ORDER BY citing_year;
+
+-- Country recognition rankings.
+SELECT
+  citing_year,
+  country,
+
+  ROUND(observed_external, 1) AS observed,
+  ROUND(expected_external, 1) AS expected,
+
+  ROUND(recognition_ratio, 3) AS recognition_ratio,
+  ROUND(log2_recognition, 3) AS log2_recognition
+
+FROM
+  `aiwriting-488923.schcom.geo5_foreign_conditional_pilot`
+
+WHERE citing_year = 2025
+  AND expected_external >= 10000
+
+ORDER BY log2_recognition DESC;
+
+
+-- FIGURE 5 | N2 foreign-conditional recognition: language and cited-source pilot
+-- Reads ONLY previously materialized geo5_* tables, not OpenAlex works or reference_edges.
+-- Main population: Fixed26 English citing articles, fractional authorship.
+-- Pilot citing years 2015 and 2025; five-year cited cohorts already in geo5_edges.
+-- IMPORTANT: no claims of full English-text language verification: OpenAlex language is metadata-based.
+-- The 2025 and 2015 cited cohorts differ, so comparisons are descriptive.
+-- Check the dry-run bytes and available slots before executing.
+
+DECLARE min_expected FLOAT64 DEFAULT 10000;
+
+-- A. Confirm the cached tables and the fixed cited-journal source identifiers.
+ASSERT (SELECT COUNT(*) > 0 FROM `aiwriting-488923.schcom.geo5_edges`
+        WHERE universe='CWTS_Core_Fixed26' AND citing_year IN (2015,2025))
+  AS 'Missing cached pilot edges';
+ASSERT (SELECT COUNT(*) > 0 FROM `aiwriting-488923.schcom.source_panel`
+        WHERE COALESCE(in_panel_26,FALSE))
+  AS 'No Fixed26 source IDs found';
+
+-- B. Create eligible cited works for BOTH observed and opportunity denominators.
+-- The all-language regime reproduces the pilot eligibility.
+-- Stable-source restriction applies to the CITED work, not merely citing work.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_sensitivity_cited` 
+CLUSTER BY work_id, regime AS
+WITH fixed_sources AS (
+  SELECT DISTINCT source_id
+  FROM `aiwriting-488923.schcom.source_panel`
+  WHERE COALESCE(in_panel_26,FALSE)
+), base AS (
+  SELECT d.work_id,d.pub_year,d.subfield_id,m.language,m.source_id,
+    f.source_id IS NOT NULL AS fixed_cited_source
+  FROM `aiwriting-488923.schcom.geo5_citable` d
+  JOIN `aiwriting-488923.schcom.geo5_work_metadata` m
+    ON d.work_id=m.work_id AND d.pub_year=m.pub_year
+  LEFT JOIN fixed_sources f ON m.source_id=f.source_id
+  WHERE d.pub_year BETWEEN 2010 AND 2024
+)
+SELECT work_id,pub_year,subfield_id,regime
+FROM base,
+UNNEST(ARRAY_CONCAT(
+  ['all_languages'],
+  IF(language='en',['english_cited'],ARRAY<STRING>[]),
+  IF(language='en' AND fixed_cited_source,['english_fixed_cited'],ARRAY<STRING>[])
+)) AS regime;
+
+-- C. Citation edges eligible for each regime. Keep the same source of English citing works.
+-- Deduplication already occurred when geo5_edges was created.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_sensitivity_edges`
+CLUSTER BY regime,citing_year,cited_subfield AS
+SELECT d.regime,e.citing_year,e.cited_year,e.citation_age,
+ e.citing_subfield,e.cited_subfield,e.citing_work_id,e.cited_work_id
+FROM `aiwriting-488923.schcom.geo5_edges` e
+JOIN `aiwriting-488923.schcom.geo5_sensitivity_cited` d
+ ON e.cited_work_id=d.work_id AND e.cited_year=d.pub_year
+WHERE e.universe='CWTS_Core_Fixed26' AND e.citing_year IN (2015,2025);
+
+-- D. Geographic opportunities among all eligible indexed cited works, including uncited works.
+-- Each eligible work contributes one unit of fractional country mass if its geography is known.
+-- This matches the pilot's geography-conditioned estimand.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_sensitivity_supply`
+CLUSTER BY regime,pub_year,subfield_id AS
+WITH weighted AS (
+ SELECT d.regime,d.pub_year,d.subfield_id,w.country,w.weight
+ FROM `aiwriting-488923.schcom.geo5_sensitivity_cited` d
+ JOIN `aiwriting-488923.schcom.geo5_weights` w
+  ON d.work_id=w.work_id AND d.pub_year=w.pub_year
+ WHERE w.scheme='fractional'
+), agg AS (
+ SELECT regime,pub_year,subfield_id,country,SUM(weight) AS country_supply
+ FROM weighted GROUP BY 1,2,3,4
+)
+SELECT *,SUM(country_supply) OVER(PARTITION BY regime,pub_year,subfield_id) AS total_supply,
+ SAFE_DIVIDE(country_supply,SUM(country_supply) OVER(PARTITION BY regime,pub_year,subfield_id)) AS q
+FROM agg;
+
+-- E. Observed country-pair flows, materialized ONCE across three regimes.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_sensitivity_flows`
+CLUSTER BY regime,citing_year,cited_subfield AS
+SELECT e.regime,e.citing_year,e.cited_year,e.citation_age,
+ e.citing_subfield,e.cited_subfield,
+ o.country AS origin_country,d.country AS destination_country,
+ SUM(o.weight*d.weight) AS observed
+FROM `aiwriting-488923.schcom.geo5_sensitivity_edges` e
+JOIN `aiwriting-488923.schcom.geo5_weights` o
+ ON e.citing_work_id=o.work_id AND o.scheme='fractional'
+JOIN `aiwriting-488923.schcom.geo5_weights` d
+ ON e.cited_work_id=d.work_id AND d.scheme='fractional'
+GROUP BY 1,2,3,4,5,6,7,8;
+
+-- F. Foreign-conditional N2. Reallocate ACTUAL observed foreign citation mass
+-- across eligible foreign-country supply shares, within origin and field-age-year strata.
+-- IMPORTANT: origin==destination contributions are omitted from N2, but remain
+-- available in geo5_sensitivity_flows for N1 cross-border analysis.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_sensitivity_n2`
+CLUSTER BY regime,citing_year,destination_country AS
+WITH foreign_slots AS (
+ SELECT regime,citing_year,cited_year,citation_age,citing_subfield,cited_subfield,
+ origin_country,SUM(observed) AS foreign_mass
+ FROM `aiwriting-488923.schcom.geo5_sensitivity_flows`
+ WHERE origin_country!=destination_country
+ GROUP BY 1,2,3,4,5,6,7
+), origins AS (
+ SELECT s.*,COALESCE(q.q,0.0) AS own_supply_share
+ FROM foreign_slots s
+ LEFT JOIN `aiwriting-488923.schcom.geo5_sensitivity_supply` q
+  ON s.regime=q.regime AND s.cited_year=q.pub_year
+  AND s.cited_subfield=q.subfield_id AND s.origin_country=q.country
+), expected AS (
+ SELECT s.regime,s.citing_year,q.country AS destination_country,
+ SUM(s.foreign_mass * SAFE_DIVIDE(q.q,1-s.own_supply_share)) AS expected_external
+ FROM origins s
+ JOIN `aiwriting-488923.schcom.geo5_sensitivity_supply` q
+  ON s.regime=q.regime AND s.cited_year=q.pub_year
+  AND s.cited_subfield=q.subfield_id
+ WHERE q.country!=s.origin_country AND s.own_supply_share < 1-1e-12
+ GROUP BY 1,2,3
+), observed AS (
+ SELECT regime,citing_year,destination_country,
+ SUM(observed) AS observed_external
+ FROM `aiwriting-488923.schcom.geo5_sensitivity_flows`
+ WHERE origin_country!=destination_country
+ GROUP BY 1,2,3
+)
+SELECT COALESCE(o.regime,e.regime) AS regime,
+ COALESCE(o.citing_year,e.citing_year) AS citing_year,
+ COALESCE(o.destination_country,e.destination_country) AS destination_country,
+ COALESCE(o.observed_external,0) AS observed_external,
+ COALESCE(e.expected_external,0) AS expected_external,
+ SAFE_DIVIDE(o.observed_external,e.expected_external) AS recognition_ratio,
+ IF(o.observed_external>0 AND e.expected_external>0,
+   LOG(SAFE_DIVIDE(o.observed_external,e.expected_external),2),NULL) AS log2_recognition
+FROM observed o FULL OUTER JOIN expected e
+ USING(regime,citing_year,destination_country);
+
+-- G. Required audit: N2 mass balance, plus source and language attrition.
+-- A failed mass reconciliation must NOT be ignored: it can indicate
+-- zero foreign opportunity for an origin/stratum or a join/eligibility error.
+SELECT regime,citing_year,
+ ROUND(SUM(observed_external),2) AS observed_foreign,
+ ROUND(SUM(expected_external),2) AS expected_foreign,
+ ROUND(SUM(observed_external)-SUM(expected_external),4) AS difference,
+ SAFE_DIVIDE(SUM(observed_external),NULLIF(SUM(expected_external),0)) AS mass_ratio
+FROM `aiwriting-488923.schcom.geo5_sensitivity_n2`
+GROUP BY 1,2 ORDER BY 1,2;
+
+SELECT regime,citing_year,COUNT(DISTINCT cited_work_id) AS distinct_cited_works,
+ COUNT(*) AS eligible_reference_edges
+FROM `aiwriting-488923.schcom.geo5_sensitivity_edges`
+GROUP BY 1,2 ORDER BY 1,2;
+
+-- H. Country comparisons: 2015 and 2025, same set of countries and 10k support
+-- in the baseline all-language 2025 model. Display all three ratios side by side.
+WITH eligible_countries AS (
+ SELECT destination_country
+ FROM `aiwriting-488923.schcom.geo5_sensitivity_n2`
+ WHERE regime='all_languages' AND citing_year=2025 AND expected_external>=10000
+), pivoted AS (
+ SELECT n.citing_year,n.destination_country,
+ MAX(IF(regime='all_languages',recognition_ratio,NULL)) AS all_languages,
+ MAX(IF(regime='english_cited',recognition_ratio,NULL)) AS english_cited,
+ MAX(IF(regime='english_fixed_cited',recognition_ratio,NULL)) AS english_fixed_cited,
+ MAX(IF(regime='english_cited',expected_external,NULL)) AS english_expected,
+ MAX(IF(regime='english_fixed_cited',expected_external,NULL)) AS fixed_expected
+ FROM `aiwriting-488923.schcom.geo5_sensitivity_n2` n
+ JOIN eligible_countries USING(destination_country)
+ GROUP BY 1,2
+)
+SELECT * FROM pivoted ORDER BY citing_year DESC,all_languages DESC;
+
+
+-- FIGURE 5 | FULL ANNUAL GEOGRAPHICAL BACKBONE
+-- BigQuery Standard SQL; run sequentially in ONE script.
+-- One raw reference_edges scan; other steps reuse geo5_* metadata.
+-- IMPORTANT: N1/N2 are conditional on matched cited subfield/age and citing-origin slots.
+-- They do not adjust for paper-level topical similarity within subfields.
+-- Three citing universes; three authorship schemes; three cited regimes.
+-- N1 and N2 computed below; N3 is NOT computed in this script.
+-- Requires existing pilot geo5_work_metadata, geo5_weights, source_panel.
+-- IMPORTANT: select and execute Stages 0-2 first; dry-run Stage 3.
+-- Then execute Stages 3-12. Inspect signature candidate count before Stage 13.
+-- Do not execute the entire file at once without these cost gates.
+
+DECLARE first_year INT64 DEFAULT 2005;
+DECLARE last_year INT64 DEFAULT 2025;
+
+-- STAGE 0: Confirm cached work metadata covers all needed years.
+ASSERT (SELECT COUNT(*)>0 FROM `aiwriting-488923.schcom.geo5_work_metadata`
+        WHERE pub_year=2000) AS 'Missing 2000 work metadata';
+ASSERT (SELECT COUNT(*)>0 FROM `aiwriting-488923.schcom.geo5_work_metadata`
+        WHERE pub_year=2025) AS 'Missing 2025 work metadata';
+ASSERT (SELECT COUNT(*)>0 FROM `aiwriting-488923.schcom.geo5_weights`
+        WHERE scheme='auth50') AS 'Missing country weights';
+
+-- PRE-FLIGHT: fail before any expensive materialization if cached inputs are invalid.
+ASSERT (SELECT COUNT(*) = COUNT(DISTINCT work_id)
+ FROM `aiwriting-488923.schcom.geo5_work_metadata`)
+ AS 'Metadata has duplicate work_id; fix before running';
+ASSERT (SELECT COUNT(*) = COUNT(DISTINCT TO_JSON_STRING(STRUCT(work_id,pub_year,scheme,country)))
+ FROM `aiwriting-488923.schcom.geo5_weights`)
+ AS 'Country weights have duplicate work/year/scheme/country';
+ASSERT (SELECT COUNTIF(ABS(weight_sum-1)>1e-7)=0 FROM (
+ SELECT work_id,pub_year,scheme,SUM(weight) weight_sum
+ FROM `aiwriting-488923.schcom.geo5_weights`
+ GROUP BY 1,2,3)) AS 'Country weights not normalized';
+ASSERT (SELECT COUNT(*)=0 FROM `aiwriting-488923.schcom.geo5_weights`
+ WHERE country IS NULL OR country='' OR weight<=0 OR IS_INF(weight) OR IS_NAN(weight))
+ AS 'Invalid country weight';
+
+-- STAGE 1: Rebuild annual citing population from existing paper_metrics.
+-- Source membership mirrors the previously validated pilot rule.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_full_citing`
+PARTITION BY RANGE_BUCKET(pub_year,GENERATE_ARRAY(2005,2027,1))
+CLUSTER BY work_id,universe AS
+WITH fixed_sources AS (
+ SELECT source_id FROM `aiwriting-488923.schcom.source_panel`
+ WHERE COALESCE(in_panel_26,FALSE) GROUP BY source_id
+), membership AS (
+ SELECT p.work_id,p.pub_year,
+ LOGICAL_OR(COALESCE(p.is_cwts_core,FALSE)) AS core,
+ LOGICAL_OR(COALESCE(p.is_cwts_core,FALSE) AND f.source_id IS NOT NULL) AS fixed26
+ FROM `aiwriting-488923.schcom.paper_metrics` p
+ LEFT JOIN fixed_sources f ON p.source_id=f.source_id
+ WHERE p.pub_year BETWEEN first_year AND last_year
+ GROUP BY 1,2
+)
+SELECT m.work_id,m.pub_year,u AS universe,w.subfield_id AS citing_subfield
+FROM membership m
+JOIN `aiwriting-488923.schcom.geo5_work_metadata` w
+ ON m.work_id=w.work_id AND m.pub_year=w.pub_year
+CROSS JOIN UNNEST(ARRAY_CONCAT(
+ ['All'],IF(core,['CWTS_Core'],ARRAY<STRING>[]),
+ IF(fixed26,['CWTS_Core_Fixed26'],ARRAY<STRING>[]))) u
+WHERE w.language='en' AND w.object_type='article'
+ AND NOT w.is_xpac AND NOT w.is_paratext
+ AND w.subfield_id!='UNKNOWN';
+
+-- STAGE 2: Reusable cited-object eligibility including zero-cited works.
+-- Fixed26 cited sources are defined by the existing source panel.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_full_citable`
+PARTITION BY RANGE_BUCKET(pub_year,GENERATE_ARRAY(2000,2026,1))
+CLUSTER BY work_id,regime AS
+WITH fixed_sources AS (
+ SELECT source_id FROM `aiwriting-488923.schcom.source_panel`
+ WHERE COALESCE(in_panel_26,FALSE) GROUP BY source_id
+), base AS (
+ SELECT m.work_id,m.pub_year,m.subfield_id,m.language,
+  f.source_id IS NOT NULL AS is_fixed_source
+ FROM `aiwriting-488923.schcom.geo5_work_metadata` m
+ LEFT JOIN fixed_sources f ON m.source_id=f.source_id
+ WHERE m.pub_year BETWEEN 2000 AND 2024
+ AND m.object_type='article' AND NOT m.is_xpac AND NOT m.is_paratext
+ AND m.subfield_id!='UNKNOWN'
+)
+SELECT work_id,pub_year,subfield_id,regime
+FROM base CROSS JOIN UNNEST(ARRAY_CONCAT(
+ ['all_languages'],
+ IF(language='en',['english_cited'],ARRAY<STRING>[]),
+ IF(language='en' AND is_fixed_source,['english_fixed_cited'],ARRAY<STRING>[]))) regime;
+
+ASSERT (SELECT COUNT(*)=COUNT(DISTINCT TO_JSON_STRING(STRUCT(work_id,pub_year,universe)))
+ FROM `aiwriting-488923.schcom.geo5_full_citing`)
+ AS 'Duplicate citing memberships';
+ASSERT (SELECT COUNT(*)=COUNT(DISTINCT TO_JSON_STRING(STRUCT(work_id,pub_year,regime)))
+ FROM `aiwriting-488923.schcom.geo5_full_citable`)
+ AS 'Duplicate citable memberships';
+ASSERT (SELECT COUNT(*)=COUNT(DISTINCT work_id)
+ FROM (SELECT DISTINCT work_id,pub_year,subfield_id
+       FROM `aiwriting-488923.schcom.geo5_full_citable`))
+ AS 'Conflicting cited work years or subfields';
+
+-- STAGE 3: THE ONLY RAW REFERENCE-EDGE SCAN. Materialize distinct
+-- eligible citing -> cited work links with the necessary field/age data.
+-- Do NOT expand by country or citation regime here.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_full_edges`
+PARTITION BY RANGE_BUCKET(citing_year,GENERATE_ARRAY(2005,2027,1))
+CLUSTER BY citing_work_id,cited_work_id AS
+SELECT DISTINCT
+ c.universe,c.work_id AS citing_work_id,c.pub_year AS citing_year,
+ c.citing_subfield,d.work_id AS cited_work_id,d.pub_year AS cited_year,
+ d.subfield_id AS cited_subfield,c.pub_year-d.pub_year AS citation_age
+FROM `aiwriting-488923.schcom.reference_edges` e
+JOIN `aiwriting-488923.schcom.geo5_full_citing` c
+ ON e.work_id=c.work_id AND e.pub_year=c.pub_year
+JOIN (SELECT DISTINCT work_id,pub_year,subfield_id
+      FROM `aiwriting-488923.schcom.geo5_full_citable`) d
+ ON e.cited_work_id=d.work_id
+ AND d.pub_year BETWEEN c.pub_year-5 AND c.pub_year-1
+WHERE e.pub_year BETWEEN first_year AND last_year;
+
+ASSERT (SELECT COUNT(*)=COUNT(DISTINCT TO_JSON_STRING(STRUCT(universe,citing_work_id,cited_work_id)))
+ FROM `aiwriting-488923.schcom.geo5_full_edges`) AS 'Duplicate citation edges';
+
+-- STAGE 4: All observed country flows across cited regimes and schemes.
+-- Uses ONLY cached full_edges and cached geo5_weights.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_full_flows`
+PARTITION BY RANGE_BUCKET(citing_year,GENERATE_ARRAY(2005,2027,1))
+CLUSTER BY universe,regime,scheme,cited_subfield AS
+SELECT e.universe,r.regime,o.scheme,e.citing_year,e.cited_year,
+ e.citation_age,e.citing_subfield,e.cited_subfield,
+ o.country AS origin_country,d.country AS destination_country,
+ SUM(o.weight*d.weight) AS observed
+FROM `aiwriting-488923.schcom.geo5_full_edges` e
+JOIN `aiwriting-488923.schcom.geo5_full_citable` r
+ ON e.cited_work_id=r.work_id AND e.cited_year=r.pub_year
+JOIN `aiwriting-488923.schcom.geo5_weights` o
+ ON e.citing_work_id=o.work_id
+JOIN `aiwriting-488923.schcom.geo5_weights` d
+ ON e.cited_work_id=d.work_id AND e.cited_year=d.pub_year AND o.scheme=d.scheme
+GROUP BY 1,2,3,4,5,6,7,8,9,10;
+
+-- STAGE 5: Supply shares; denominator includes zero-cited works.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_full_supply`
+CLUSTER BY regime,scheme,pub_year,subfield_id AS
+WITH counts AS (
+ SELECT r.regime,w.scheme,r.pub_year,r.subfield_id,w.country,
+ SUM(w.weight) AS supply_mass
+ FROM `aiwriting-488923.schcom.geo5_full_citable` r
+ JOIN `aiwriting-488923.schcom.geo5_weights` w
+ ON r.work_id=w.work_id AND r.pub_year=w.pub_year
+ GROUP BY 1,2,3,4,5
+)
+SELECT *, SUM(supply_mass) OVER(PARTITION BY regime,scheme,pub_year,subfield_id)
+ AS total_known_supply,
+ SAFE_DIVIDE(supply_mass,SUM(supply_mass) OVER(
+ PARTITION BY regime,scheme,pub_year,subfield_id)) AS q
+FROM counts;
+
+-- STAGE 6: Store origin-specific observed reference slots and foreign slots.
+-- Compact inputs for both N1 and N2; no country-pair Cartesian expansion.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_full_slots`
+CLUSTER BY universe,regime,scheme,citing_year AS
+SELECT universe,regime,scheme,citing_year,cited_year,citation_age,
+ citing_subfield,cited_subfield,origin_country,
+ SUM(observed) AS all_slots,
+ SUM(IF(origin_country!=destination_country,observed,0)) AS foreign_slots
+FROM `aiwriting-488923.schcom.geo5_full_flows`
+GROUP BY 1,2,3,4,5,6,7,8,9;
+
+-- Fail before computing N2 if any origin stratum has foreign citations
+-- but its eligible supply contains no foreign destination.
+ASSERT (SELECT COUNT(*)=0 FROM (
+ SELECT s.*,COALESCE(q.q,0) q_origin
+ FROM `aiwriting-488923.schcom.geo5_full_slots` s
+ LEFT JOIN `aiwriting-488923.schcom.geo5_full_supply` q
+ ON s.regime=q.regime AND s.scheme=q.scheme
+ AND s.cited_year=q.pub_year AND s.cited_subfield=q.subfield_id
+ AND s.origin_country=q.country
+ ) WHERE foreign_slots>1e-8 AND q_origin>=1-1e-10)
+ AS 'N2 impossible foreign destination stratum';
+
+-- STAGE 7: N1 and N2 expected mass by DESTINATION COUNTRY.
+-- N1: all_slots*q. N2: foreign_slots*q/(1-q_origin), j != origin.
+-- Foreign slots with no eligible foreign destination are audited, not hidden.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_full_expected_country`
+PARTITION BY RANGE_BUCKET(citing_year,GENERATE_ARRAY(2005,2027,1))
+CLUSTER BY universe,regime,scheme,destination_country AS
+WITH origin AS (
+ SELECT s.*,COALESCE(own.q,0.0) AS q_origin
+ FROM `aiwriting-488923.schcom.geo5_full_slots` s
+ LEFT JOIN `aiwriting-488923.schcom.geo5_full_supply` own
+ ON s.regime=own.regime AND s.scheme=own.scheme
+ AND s.cited_year=own.pub_year AND s.cited_subfield=own.subfield_id
+ AND s.origin_country=own.country
+)
+SELECT s.universe,s.regime,s.scheme,s.citing_year,
+ q.country AS destination_country,
+ SUM(s.all_slots*q.q) AS n1_expected_total,
+ SUM(IF(s.origin_country!=q.country,s.all_slots*q.q,0)) AS n1_expected_external,
+ SUM(IF(s.origin_country!=q.country AND s.q_origin<1-1e-12,
+  s.foreign_slots*SAFE_DIVIDE(q.q,1-s.q_origin),0)) AS n2_expected_external
+FROM origin s
+JOIN `aiwriting-488923.schcom.geo5_full_supply` q
+ ON s.regime=q.regime AND s.scheme=q.scheme
+ AND s.cited_year=q.pub_year AND s.cited_subfield=q.subfield_id
+GROUP BY 1,2,3,4,5;
+
+-- STAGE 8: Compact observed and N2-recognition results.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_full_recognition`
+PARTITION BY RANGE_BUCKET(citing_year,GENERATE_ARRAY(2005,2027,1))
+CLUSTER BY universe,regime,scheme,destination_country AS
+WITH obs AS (
+ SELECT universe,regime,scheme,citing_year,destination_country,
+ SUM(observed) AS observed_total,
+ SUM(IF(origin_country!=destination_country,observed,0)) AS observed_external
+ FROM `aiwriting-488923.schcom.geo5_full_flows`
+ GROUP BY 1,2,3,4,5
+)
+SELECT COALESCE(o.universe,e.universe) AS universe,
+ COALESCE(o.regime,e.regime) AS regime,
+ COALESCE(o.scheme,e.scheme) AS scheme,
+ COALESCE(o.citing_year,e.citing_year) AS citing_year,
+ COALESCE(o.destination_country,e.destination_country) AS destination_country,
+ COALESCE(o.observed_total,0) AS observed_total,
+ COALESCE(o.observed_external,0) AS observed_external,
+ COALESCE(e.n1_expected_total,0) AS n1_expected_total,
+ COALESCE(e.n1_expected_external,0) AS n1_expected_external,
+ COALESCE(e.n2_expected_external,0) AS n2_expected_external,
+ SAFE_DIVIDE(o.observed_external,e.n2_expected_external) AS n2_ratio,
+ IF(o.observed_external>0 AND e.n2_expected_external>0,
+ LOG(o.observed_external/e.n2_expected_external,2),NULL) AS n2_log2
+FROM obs o
+FULL OUTER JOIN `aiwriting-488923.schcom.geo5_full_expected_country` e
+ USING(universe,regime,scheme,citing_year,destination_country);
+
+-- STAGE 9: N1 observed vs expected international circulation.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_full_integration` AS
+SELECT universe,regime,scheme,citing_year,
+ SUM(observed_total) AS observed_mass,
+ SUM(observed_external) AS observed_external,
+ SUM(n1_expected_total) AS n1_expected_mass,
+ SUM(n1_expected_external) AS n1_expected_external,
+ SUM(n2_expected_external) AS n2_expected_external,
+ 100*SAFE_DIVIDE(SUM(observed_external),SUM(observed_total)) AS observed_crossborder_pct,
+ 100*SAFE_DIVIDE(SUM(n1_expected_external),SUM(n1_expected_total)) AS n1_crossborder_pct
+FROM `aiwriting-488923.schcom.geo5_full_recognition`
+GROUP BY 1,2,3,4;
+
+-- STAGE 10: N3 origin/destination-preserving MIXING null at REGIONAL
+-- level should be derived later from geo5_full_flows. Avoid materializing
+-- all possible country-pair expectations for all 27 specifications now.
+
+-- ================================================================
+-- STAGE 11: EXCLUSIVE CROSS-BORDER, SAME FULL BACKBONE
+-- Complete identified country sets, NOT thresholded sets.
+-- Each citation with both country sets known is 0/1 exclusive.
+-- Country-set supply includes zero-cited eligible works.
+-- ================================================================
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_full_country_sets`
+CLUSTER BY work_id AS
+SELECT work_id,pub_year,
+ ARRAY_AGG(DISTINCT country ORDER BY country) AS countries,
+ COUNT(DISTINCT country) AS n_countries
+FROM `aiwriting-488923.schcom.geo5_work_country`
+WHERE fractional_weight>0 AND country IS NOT NULL
+GROUP BY 1,2;
+
+ASSERT (SELECT COUNT(*)=COUNT(DISTINCT work_id)
+ FROM `aiwriting-488923.schcom.geo5_full_country_sets`)
+ AS 'Duplicate country sets';
+
+-- Edge classification: one record per citing universe and edge;
+-- fractional off-diagonal mass and exclusive 0/1 on same known-set sample.
+-- We derive fractional domestic mass without expanding all country pairs.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_full_exclusive_edges`
+PARTITION BY RANGE_BUCKET(citing_year,GENERATE_ARRAY(2005,2027,1))
+CLUSTER BY universe,citing_work_id,cited_work_id AS
+WITH known_edges AS (
+ SELECT e.universe,e.citing_year,e.cited_year,e.citation_age,
+ e.citing_subfield,e.cited_subfield,e.citing_work_id,e.cited_work_id,
+ cs.countries AS origin_countries,ds.countries AS destination_countries,
+ IF(EXISTS(SELECT 1 FROM UNNEST(cs.countries) c
+           WHERE c IN UNNEST(ds.countries)),0.0,1.0) AS exclusive_mass
+ FROM `aiwriting-488923.schcom.geo5_full_edges` e
+ JOIN `aiwriting-488923.schcom.geo5_full_country_sets` cs
+ ON e.citing_work_id=cs.work_id AND e.citing_year=cs.pub_year
+ JOIN `aiwriting-488923.schcom.geo5_full_country_sets` ds
+ ON e.cited_work_id=ds.work_id AND e.cited_year=ds.pub_year
+), domestic AS (
+ SELECT e.universe,e.citing_work_id,e.cited_work_id,
+ SUM(o.weight*d.weight) AS domestic_mass
+ FROM `aiwriting-488923.schcom.geo5_full_edges` e
+ JOIN `aiwriting-488923.schcom.geo5_weights` o
+ ON e.citing_work_id=o.work_id AND e.citing_year=o.pub_year
+ AND o.scheme='fractional'
+ JOIN `aiwriting-488923.schcom.geo5_weights` d
+ ON e.cited_work_id=d.work_id AND e.cited_year=d.pub_year
+ AND d.scheme='fractional' AND o.country=d.country
+ GROUP BY 1,2,3
+)
+SELECT e.*,1.0-COALESCE(d.domestic_mass,0.0) AS fractional_foreign_mass,
+ (1.0-COALESCE(d.domestic_mass,0.0))-e.exclusive_mass AS overlap_component
+FROM known_edges e
+LEFT JOIN domestic d USING(universe,citing_work_id,cited_work_id);
+
+ASSERT (SELECT COUNTIF(fractional_foreign_mass < -1e-7
+ OR fractional_foreign_mass > 1+1e-7 OR overlap_component < -1e-7)>0
+ FROM `aiwriting-488923.schcom.geo5_full_exclusive_edges`)=FALSE
+ AS 'Exclusive / fractional identity failure';
+
+-- Restrict exclusive observed AND expected to edges with known geography
+-- on both sides. A citation is a single unit (not expanded by country).
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_full_exclusive_observed` AS
+SELECT e.universe,r.regime,e.citing_year,
+ COUNT(*) AS known_edges,
+ SUM(e.exclusive_mass) AS observed_exclusive,
+ SUM(e.fractional_foreign_mass) AS fractional_foreign_same_sample,
+ SUM(e.overlap_component) AS collaboration_overlap
+FROM `aiwriting-488923.schcom.geo5_full_exclusive_edges` e
+JOIN `aiwriting-488923.schcom.geo5_full_citable` r
+ ON e.cited_work_id=r.work_id AND e.cited_year=r.pub_year
+GROUP BY 1,2,3;
+
+-- Supply signatures: counted once per eligible indexed cited work,
+-- including uncited works, restricted to geographically attributable works.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_full_exclusive_supply`
+CLUSTER BY regime,pub_year,subfield_id AS
+SELECT r.regime,r.pub_year,r.subfield_id,
+ TO_JSON_STRING(cs.countries) AS country_signature,
+ ANY_VALUE(cs.countries) AS countries,
+ COUNT(*) AS n_objects
+FROM `aiwriting-488923.schcom.geo5_full_citable` r
+JOIN `aiwriting-488923.schcom.geo5_full_country_sets` cs
+ ON r.work_id=cs.work_id AND r.pub_year=cs.pub_year
+GROUP BY 1,2,3,4;
+
+-- Origin signatures and observed reference slots on the SAME
+-- geographically-attributed edge sample as the exclusive numerator.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_full_exclusive_slots`
+CLUSTER BY universe,regime,citing_year AS
+SELECT e.universe,r.regime,e.citing_year,e.cited_year,
+ e.citation_age,e.citing_subfield,e.cited_subfield,
+ TO_JSON_STRING(e.origin_countries) AS origin_signature,
+ ANY_VALUE(e.origin_countries) AS origin_countries,
+ COUNT(*) AS n_slots
+FROM `aiwriting-488923.schcom.geo5_full_exclusive_edges` e
+JOIN `aiwriting-488923.schcom.geo5_full_citable` r
+ ON e.cited_work_id=r.work_id AND e.cited_year=r.pub_year
+GROUP BY 1,2,3,4,5,6,7,8;
+
+ASSERT (SELECT COUNT(*)=0 FROM (
+ SELECT o.universe,o.regime,o.citing_year,o.known_edges,
+ s.n_slots FROM `aiwriting-488923.schcom.geo5_full_exclusive_observed` o
+ JOIN (SELECT universe,regime,citing_year,SUM(n_slots) n_slots
+ FROM `aiwriting-488923.schcom.geo5_full_exclusive_slots`
+ GROUP BY 1,2,3) s USING(universe,regime,citing_year)
+ WHERE o.known_edges!=s.n_slots)) AS 'Exclusive slots mismatch';
+
+-- ================================================================
+-- STAGE 12: COST GATE FOR COUNTRY-SET SIGNATURE NULL
+-- This SELECT is intentionally placed BEFORE the expensive join.
+-- Run through this point first; inspect candidate_pairs.
+-- ================================================================
+SELECT a.regime,COUNT(*) AS candidate_signature_pairs
+FROM `aiwriting-488923.schcom.geo5_full_exclusive_slots` a
+JOIN `aiwriting-488923.schcom.geo5_full_exclusive_supply` b
+ ON a.regime=b.regime AND a.cited_year=b.pub_year
+ AND a.cited_subfield=b.subfield_id
+GROUP BY 1 ORDER BY 1;
+
+-- ================================================================
+-- STAGE 13: COUNTRY-SET N1 EXPECTATION
+-- IMPORTANT: Only run if Stage 12's signature join is affordable.
+-- ================================================================
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_full_exclusive_expected` AS
+WITH p AS (
+ SELECT a.universe,a.regime,a.citing_year,a.cited_year,
+ a.citation_age,a.citing_subfield,a.cited_subfield,a.origin_signature,
+ ANY_VALUE(a.n_slots) AS n_slots,
+ SAFE_DIVIDE(SUM(IF(EXISTS(
+ SELECT 1 FROM UNNEST(a.origin_countries) c
+ WHERE c IN UNNEST(b.countries)),0,b.n_objects)),
+ SUM(b.n_objects)) AS p_exclusive
+ FROM `aiwriting-488923.schcom.geo5_full_exclusive_slots` a
+ JOIN `aiwriting-488923.schcom.geo5_full_exclusive_supply` b
+ ON a.regime=b.regime AND a.cited_year=b.pub_year
+ AND a.cited_subfield=b.subfield_id
+ GROUP BY 1,2,3,4,5,6,7,8
+)
+SELECT universe,regime,citing_year,
+ SUM(n_slots) AS n_slots,
+ SUM(n_slots*p_exclusive) AS expected_exclusive,
+ SAFE_DIVIDE(SUM(n_slots*p_exclusive),SUM(n_slots)) AS expected_share
+FROM p GROUP BY 1,2,3;
+
+ASSERT (SELECT COUNTIF(ABS(o.known_edges-e.n_slots)>0)=0
+ FROM `aiwriting-488923.schcom.geo5_full_exclusive_observed` o
+ FULL OUTER JOIN `aiwriting-488923.schcom.geo5_full_exclusive_expected` e
+ USING(universe,regime,citing_year)) AS 'Exclusive expected slots lost';
+
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_full_foreign_comparison` AS
+WITH frac AS (
+ SELECT universe,regime,scheme,citing_year,
+ 'off_diagonal_'||scheme AS measure,
+ observed_mass AS denominator,
+ observed_external AS observed,
+ n1_expected_external AS n1_expected,
+ 100*SAFE_DIVIDE(observed_external,observed_mass) AS observed_pct,
+ 100*SAFE_DIVIDE(n1_expected_external,n1_expected_mass) AS n1_expected_pct
+ FROM `aiwriting-488923.schcom.geo5_full_integration`
+), excl AS (
+ SELECT o.universe,o.regime,'exclusive' AS scheme,o.citing_year,
+ 'exclusive_disjoint_sets' AS measure,
+ CAST(o.known_edges AS FLOAT64) AS denominator,
+ o.observed_exclusive AS observed,
+ e.expected_exclusive AS n1_expected,
+ 100*SAFE_DIVIDE(o.observed_exclusive,o.known_edges) AS observed_pct,
+ 100*e.expected_share AS n1_expected_pct
+ FROM `aiwriting-488923.schcom.geo5_full_exclusive_observed` o
+ JOIN `aiwriting-488923.schcom.geo5_full_exclusive_expected` e
+ USING(universe,regime,citing_year)
+)
+SELECT * FROM frac UNION ALL SELECT * FROM excl;
+
+-- ================================================================
+-- STAGE 14: RECONCILIATION / DIAGNOSTICS
+-- ================================================================
+ASSERT (SELECT COUNTIF(ABS(observed_mass-n1_expected_mass)>
+ GREATEST(0.01,observed_mass*1e-8))=0
+ FROM `aiwriting-488923.schcom.geo5_full_integration`)
+ AS 'N1 mass mismatch';
+ASSERT (SELECT COUNTIF(ABS(observed_external-n2_expected_external)>
+ GREATEST(0.01,observed_external*1e-8))=0
+ FROM `aiwriting-488923.schcom.geo5_full_integration`)
+ AS 'N2 foreign mass mismatch';
+ASSERT (SELECT COUNTIF(expected_share<0 OR expected_share>1
+)>0
+ FROM `aiwriting-488923.schcom.geo5_full_exclusive_expected`
+ WHERE expected_share>0)=FALSE AS 'Exclusive probability invalid';
+
+SELECT c.universe,c.regime,c.citing_year,c.measure,
+ ROUND(c.observed_pct,3) AS observed_pct,
+ ROUND(c.n1_expected_pct,3) AS n1_expected_pct
+FROM `aiwriting-488923.schcom.geo5_full_foreign_comparison` c
+WHERE c.universe='CWTS_Core_Fixed26' AND c.regime='english_cited'
+ORDER BY c.citing_year,c.measure;
+
+-- Coverage audit: do not mistake perfect null mass balance for coverage.
+SELECT e.universe,r.regime,e.citing_year,
+ COUNT(*) AS cited_links_in_regime,
+ COUNTIF(cs.work_id IS NOT NULL AND ds.work_id IS NOT NULL) AS links_with_both_country_sets,
+ SAFE_DIVIDE(COUNTIF(cs.work_id IS NOT NULL AND ds.work_id IS NOT NULL),COUNT(*)) AS both_country_sets_share
+FROM `aiwriting-488923.schcom.geo5_full_edges` e
+JOIN `aiwriting-488923.schcom.geo5_full_citable` r
+ ON e.cited_work_id=r.work_id AND e.cited_year=r.pub_year
+LEFT JOIN `aiwriting-488923.schcom.geo5_full_country_sets` cs
+ ON e.citing_work_id=cs.work_id AND e.citing_year=cs.pub_year
+LEFT JOIN `aiwriting-488923.schcom.geo5_full_country_sets` ds
+ ON e.cited_work_id=ds.work_id AND e.cited_year=ds.pub_year
+GROUP BY 1,2,3 ORDER BY 1,2,3;
+
+
+-- FIGURE 5 / PRE-VISUALIZATION VALIDATION
+-- Runs ONLY against existing geo5_full_* materializations, geo5_work_metadata,
+-- geo5_weights, and source_panel. NO reference_edges scan, NO signature Cartesian join.
+-- BigQuery Standard SQL. Execute one stage at a time to control cost.
+-- Distinguish observed indexed availability from true worldwide availability.
+
+-- 0. PRE-FLIGHT: confirm required tables already exist in schcom.
+-- If a table is absent, stop and do not rerun the raw extraction blindly.
+SELECT table_name
+FROM `aiwriting-488923.schcom.INFORMATION_SCHEMA.TABLES`
+WHERE table_name IN (
+ 'geo5_full_citing','geo5_full_citable','geo5_full_edges',
+ 'geo5_full_flows','geo5_full_supply','geo5_full_slots',
+ 'geo5_full_recognition','geo5_full_integration',
+ 'geo5_full_exclusive_observed','geo5_full_exclusive_expected',
+ 'geo5_full_foreign_comparison','geo5_full_country_sets',
+ 'geo5_work_metadata','geo5_weights','source_panel')
+ORDER BY table_name;
+
+-- 1. YEARLY SOURCE COMPOSITION AND METADATA COVERAGE.
+-- Source panel flag is used as a sensitivity definition, not proof of
+-- historical source-year completeness. Counts include zero-cited works.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_audit_source_year` AS
+WITH base AS (
+ SELECT m.work_id, m.pub_year, m.source_id, m.subfield_id,
+        m.language, m.object_type,
+        IFNULL(m.is_xpac,FALSE) AS is_xpac,
+        IFNULL(m.is_paratext,FALSE) AS is_paratext,
+        IFNULL(p.in_panel_26,FALSE) AS stable_source,
+        cs.work_id IS NOT NULL AS any_country,
+        w50.work_id IS NOT NULL AS auth50_eligible
+ FROM `aiwriting-488923.schcom.geo5_work_metadata` m
+ LEFT JOIN (SELECT source_id, LOGICAL_OR(IFNULL(in_panel_26,FALSE)) AS in_panel_26
+            FROM `aiwriting-488923.schcom.source_panel` GROUP BY 1) p
+ USING(source_id)
+ LEFT JOIN (SELECT DISTINCT work_id,pub_year
+            FROM `aiwriting-488923.schcom.geo5_full_country_sets`) cs
+ ON m.work_id=cs.work_id AND m.pub_year=cs.pub_year
+ LEFT JOIN (SELECT DISTINCT work_id,pub_year
+            FROM `aiwriting-488923.schcom.geo5_weights`
+            WHERE scheme='auth50') w50
+ ON m.work_id=w50.work_id AND m.pub_year=w50.pub_year
+ WHERE m.pub_year BETWEEN 2000 AND 2025
+   AND m.object_type='article' AND NOT IFNULL(m.is_xpac,FALSE)
+   AND NOT IFNULL(m.is_paratext,FALSE)
+)
+SELECT pub_year, source_id, stable_source,
+ COUNT(*) AS indexed_articles,
+ COUNTIF(language='en') AS english_articles,
+ COUNTIF(any_country) AS works_with_country,
+ COUNTIF(language='en' AND any_country) AS english_with_country,
+ COUNTIF(auth50_eligible) AS auth50_eligible_articles,
+ SAFE_DIVIDE(COUNTIF(any_country),COUNT(*)) AS pct_country_known,
+ SAFE_DIVIDE(COUNTIF(language='en' AND any_country),COUNTIF(language='en'))
+ AS pct_english_country_known
+FROM base GROUP BY 1,2,3;
+
+-- 2. COUNTRY/COHORT SUPPLY AND COVERAGE AUDIT.
+-- Country-specific coverage cannot be inferred for works with no country.
+-- Report unassigned work fraction by subfield/year separately below.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_audit_citable_coverage` AS
+WITH work_status AS (
+ SELECT r.regime,r.pub_year,r.subfield_id,r.work_id,
+        MAX(IF(w.scheme='fractional',1,0)) AS has_fractional,
+        MAX(IF(w.scheme='auth25',1,0)) AS has_auth25,
+        MAX(IF(w.scheme='auth50',1,0)) AS has_auth50
+ FROM `aiwriting-488923.schcom.geo5_full_citable` r
+ LEFT JOIN `aiwriting-488923.schcom.geo5_weights` w
+   ON r.work_id=w.work_id AND r.pub_year=w.pub_year
+ GROUP BY 1,2,3,4
+)
+SELECT regime,pub_year,subfield_id,
+ COUNT(*) AS all_eligible_objects,
+ COUNTIF(has_fractional=1) AS fractional_eligible,
+ COUNTIF(has_auth25=1) AS auth25_eligible,
+ COUNTIF(has_auth50=1) AS auth50_eligible,
+ SAFE_DIVIDE(COUNTIF(has_fractional=1),COUNT(*)) AS fractional_coverage,
+ SAFE_DIVIDE(COUNTIF(has_auth25=1),COUNT(*)) AS auth25_retention,
+ SAFE_DIVIDE(COUNTIF(has_auth50=1),COUNT(*)) AS auth50_retention
+FROM work_status GROUP BY 1,2,3;
+
+-- 3. REFERENCE-EDGE GEOGRAPHICAL COVERAGE (uses cached edges, not raw edges).
+-- Expensive relative to aggregated stages, so run only if needed; this
+-- creates country-set coverage by year, citing universe and cited regime.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_audit_link_coverage` AS
+SELECT e.universe,r.regime,e.citing_year,
+ COUNT(*) AS eligible_links,
+ COUNTIF(o.work_id IS NOT NULL) AS citing_country_known,
+ COUNTIF(d.work_id IS NOT NULL) AS cited_country_known,
+ COUNTIF(o.work_id IS NOT NULL AND d.work_id IS NOT NULL) AS both_known,
+ SAFE_DIVIDE(COUNTIF(o.work_id IS NOT NULL AND d.work_id IS NOT NULL),COUNT(*))
+ AS both_known_share
+FROM `aiwriting-488923.schcom.geo5_full_edges` e
+JOIN `aiwriting-488923.schcom.geo5_full_citable` r
+ ON e.cited_work_id=r.work_id AND e.cited_year=r.pub_year
+LEFT JOIN `aiwriting-488923.schcom.geo5_full_country_sets` o
+ ON e.citing_work_id=o.work_id AND e.citing_year=o.pub_year
+LEFT JOIN `aiwriting-488923.schcom.geo5_full_country_sets` d
+ ON e.cited_work_id=d.work_id AND e.cited_year=d.pub_year
+GROUP BY 1,2,3;
+
+-- 4. FIXED FIELD-AGE COMPOSITION: construct strata without changing the null.
+-- Each cell is citing subfield x cited subfield x citation age.
+-- Standardize observed and N1 EXPECTED foreign SHARES using one common
+-- reference distribution (2010-2014 pooled, Fixed26 English-cited fractional).
+-- The reference weights are the same for every universe/regime/scheme.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_std_cells` AS
+WITH obs AS (
+ SELECT universe,regime,scheme,citing_year,citing_subfield,cited_subfield,citation_age,
+ SUM(observed) AS total_mass,
+ SUM(IF(origin_country!=destination_country,observed,0)) AS foreign_mass
+ FROM `aiwriting-488923.schcom.geo5_full_flows`
+ GROUP BY 1,2,3,4,5,6,7
+), origin_slots AS (
+ SELECT s.*,
+        IFNULL(q.q,0.0) AS origin_supply_share
+ FROM `aiwriting-488923.schcom.geo5_full_slots` s
+ LEFT JOIN `aiwriting-488923.schcom.geo5_full_supply` q
+ ON s.regime=q.regime AND s.scheme=q.scheme
+ AND s.cited_year=q.pub_year AND s.cited_subfield=q.subfield_id
+ AND s.origin_country=q.country
+), exp AS (
+ SELECT universe,regime,scheme,citing_year,citing_subfield,cited_subfield,citation_age,
+ SUM(all_slots*(1-origin_supply_share)) AS n1_foreign_mass
+ FROM origin_slots GROUP BY 1,2,3,4,5,6,7
+)
+SELECT o.*, e.n1_foreign_mass,
+ SAFE_DIVIDE(o.foreign_mass,o.total_mass) AS observed_share,
+ SAFE_DIVIDE(e.n1_foreign_mass,o.total_mass) AS expected_share
+FROM obs o JOIN exp e USING(universe,regime,scheme,citing_year,
+                            citing_subfield,cited_subfield,citation_age);
+
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_std_reference` AS
+SELECT citing_subfield,cited_subfield,citation_age,
+ SUM(total_mass) AS reference_mass,
+ SAFE_DIVIDE(SUM(total_mass),SUM(SUM(total_mass)) OVER()) AS reference_weight
+FROM `aiwriting-488923.schcom.geo5_std_cells`
+WHERE universe='CWTS_Core_Fixed26' AND regime='english_cited'
+ AND scheme='fractional' AND citing_year BETWEEN 2010 AND 2014
+GROUP BY 1,2,3;
+
+-- Common-support renormalization is explicitly reported. The fraction of
+-- reference weight retained must be inspected, not assumed close to one.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_std_annual` AS
+WITH joined AS (
+ SELECT c.*,r.reference_weight
+ FROM `aiwriting-488923.schcom.geo5_std_cells` c
+ JOIN `aiwriting-488923.schcom.geo5_std_reference` r
+ USING(citing_subfield,cited_subfield,citation_age)
+ WHERE c.total_mass>0
+), totals AS (
+ SELECT universe,regime,scheme,citing_year,
+ SUM(reference_weight) AS retained_reference_weight,
+ SUM(reference_weight*observed_share) AS obs_weighted,
+ SUM(reference_weight*expected_share) AS exp_weighted,
+ SUM(foreign_mass) AS observed_foreign_on_support,
+ SUM(total_mass) AS total_mass_on_support
+ FROM joined GROUP BY 1,2,3,4
+)
+SELECT *,
+ 100*SAFE_DIVIDE(obs_weighted,retained_reference_weight) AS standardized_observed_pct,
+ 100*SAFE_DIVIDE(exp_weighted,retained_reference_weight) AS standardized_n1_pct,
+ 100*SAFE_DIVIDE(obs_weighted-exp_weighted,retained_reference_weight)
+ AS standardized_gap_pp
+FROM totals;
+
+-- 5. FIXED-ORIGIN N2: compare destination recognition under fixed origin mix.
+-- Origin-specific recognition O/E is computed from foreign-conditional N2,
+-- NOT from N1. Standardize ratios using a fixed expected-mass origin mix.
+-- Common origin support is explicit. Results are a sensitivity estimand,
+-- not the same as the main aggregate O/E.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_n2_origin_cells` AS
+WITH obs AS (
+ SELECT universe,regime,scheme,citing_year,origin_country,destination_country,
+ SUM(observed) AS observed_external
+ FROM `aiwriting-488923.schcom.geo5_full_flows`
+ WHERE origin_country!=destination_country
+ GROUP BY 1,2,3,4,5,6
+), slots AS (
+ SELECT s.*,IFNULL(q.q,0.0) AS q_origin
+ FROM `aiwriting-488923.schcom.geo5_full_slots` s
+ LEFT JOIN `aiwriting-488923.schcom.geo5_full_supply` q
+ ON s.regime=q.regime AND s.scheme=q.scheme
+ AND s.cited_year=q.pub_year AND s.cited_subfield=q.subfield_id
+ AND s.origin_country=q.country
+), expected AS (
+ SELECT s.universe,s.regime,s.scheme,s.citing_year,
+ s.origin_country,q.country AS destination_country,
+ SUM(s.foreign_slots*SAFE_DIVIDE(q.q,1-s.q_origin)) AS expected_external
+ FROM slots s
+ JOIN `aiwriting-488923.schcom.geo5_full_supply` q
+ ON s.regime=q.regime AND s.scheme=q.scheme
+ AND s.cited_year=q.pub_year AND s.cited_subfield=q.subfield_id
+ WHERE s.origin_country!=q.country AND s.q_origin<1-1e-12
+ GROUP BY 1,2,3,4,5,6
+)
+SELECT e.*,IFNULL(o.observed_external,0) AS observed_external,
+ SAFE_DIVIDE(IFNULL(o.observed_external,0),e.expected_external) AS oe_ratio
+FROM expected e LEFT JOIN obs o
+USING(universe,regime,scheme,citing_year,origin_country,destination_country);
+
+-- Fixed origin distribution: pooled 2010-2014 expected mass, by destination.
+-- This avoids letting changing origin composition alone determine recognition.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_n2_origin_reference` AS
+SELECT destination_country,origin_country,
+ SUM(expected_external) AS reference_expected,
+ SAFE_DIVIDE(SUM(expected_external),
+ SUM(SUM(expected_external)) OVER(PARTITION BY destination_country)) AS origin_weight
+FROM `aiwriting-488923.schcom.geo5_n2_origin_cells`
+WHERE universe='CWTS_Core_Fixed26' AND regime='english_cited'
+ AND scheme='fractional' AND citing_year BETWEEN 2010 AND 2014
+ AND expected_external>0
+GROUP BY 1,2;
+
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_n2_fixed_origin` AS
+SELECT c.universe,c.regime,c.scheme,c.citing_year,c.destination_country,
+ SUM(r.origin_weight) AS retained_origin_weight,
+ SAFE_DIVIDE(SUM(r.origin_weight*c.oe_ratio),SUM(r.origin_weight))
+ AS fixed_origin_oe,
+ SUM(c.observed_external) AS observed_on_common_origins,
+ SUM(c.expected_external) AS expected_on_common_origins,
+ COUNT(*) AS n_origin_countries
+FROM `aiwriting-488923.schcom.geo5_n2_origin_cells` c
+JOIN `aiwriting-488923.schcom.geo5_n2_origin_reference` r
+USING(origin_country,destination_country)
+WHERE c.expected_external>0 AND c.oe_ratio IS NOT NULL
+GROUP BY 1,2,3,4,5;
+
+-- 6. COVERAGE-SENSITIVE RECOGNITION AND AN ACCOUNTING DECOMPOSITION.
+-- Ratio = observed_external / expected_external. Differences in log ratio
+-- are accounting changes, not causal effects of coverage.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_recognition_annual_diagnostics` AS
+WITH r AS (
+ SELECT universe,regime,scheme,citing_year,destination_country,
+ observed_external,n2_expected_external,
+ SAFE_DIVIDE(observed_external,n2_expected_external) AS oe
+ FROM `aiwriting-488923.schcom.geo5_full_recognition`
+), paired AS (
+ SELECT r.*,
+ MAX(IF(regime='english_cited',oe,NULL)) OVER
+  (PARTITION BY universe,scheme,citing_year,destination_country) AS english_oe,
+ MAX(IF(regime='english_fixed_cited',oe,NULL)) OVER
+  (PARTITION BY universe,scheme,citing_year,destination_country) AS fixed_oe
+ FROM r
+)
+SELECT *,
+ IF(english_oe>0 AND fixed_oe>0,LOG(fixed_oe/english_oe,2),NULL)
+ AS fixed_minus_english_log2,
+ IF(oe>0,LOG(oe,2),NULL) AS log2_oe
+FROM paired;
+
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_n2_2021_2025` AS
+SELECT universe,regime,scheme,destination_country,
+ SUM(observed_external) AS observed_external,
+ SUM(n2_expected_external) AS expected_external,
+ SAFE_DIVIDE(SUM(observed_external),SUM(n2_expected_external)) AS pooled_oe,
+ IF(SUM(observed_external)>0 AND SUM(n2_expected_external)>0,
+ LOG(SUM(observed_external)/SUM(n2_expected_external),2),NULL) AS pooled_log2_oe
+FROM `aiwriting-488923.schcom.geo5_full_recognition`
+WHERE citing_year BETWEEN 2021 AND 2025
+GROUP BY 1,2,3,4;
+
+-- 7. PRE-VIZ VALIDATION: one compact table per requirement.
+SELECT 'std_reference_weight' AS test,
+ CAST(ROUND(SUM(reference_weight),10) AS STRING) AS result
+FROM `aiwriting-488923.schcom.geo5_std_reference`;
+
+SELECT universe,regime,scheme,
+ MIN(retained_reference_weight) AS min_common_support,
+ AVG(retained_reference_weight) AS mean_common_support,
+ MAX(retained_reference_weight) AS max_common_support
+FROM `aiwriting-488923.schcom.geo5_std_annual`
+GROUP BY 1,2,3 ORDER BY 1,2,3;
+
+SELECT universe,regime,scheme,
+ MIN(retained_origin_weight) AS min_origin_support,
+ AVG(retained_origin_weight) AS mean_origin_support,
+ COUNTIF(retained_origin_weight<0.8) AS n_country_year_below_80pct
+FROM `aiwriting-488923.schcom.geo5_n2_fixed_origin`
+GROUP BY 1,2,3 ORDER BY 1,2,3;
+
+SELECT universe,regime,scheme,citing_year,
+ SUM(observed_external) AS observed_foreign,
+ SUM(n2_expected_external) AS expected_foreign,
+ SUM(observed_external)-SUM(n2_expected_external) AS error
+FROM `aiwriting-488923.schcom.geo5_full_recognition`
+GROUP BY 1,2,3,4
+HAVING ABS(error)>GREATEST(0.01,SUM(observed_external)*1e-8)
+ORDER BY ABS(error) DESC;
+-- The final query should return ZERO rows.
+
+
+-- FIGURE 5: GEOGRAPHICAL x EPISTEMIC CIRCULATION
+-- Existing geo5_full_flows + geo5_full_supply only. No raw reference scan.
+-- This constructs two DISTINCT benchmarks:
+-- (A) observed four modes of citation circulation;
+-- (B) a geography-neutral AND subfield-neutral supply benchmark
+--     conditional on citing subfield, citation age, citing year, origin country.
+-- Do not use the original N1 (which conditions on cited subfield) as a
+-- benchmark for the cross-subfield outcome: it conditions away that outcome.
+
+-- Observed country-pair and subfield-pair citation mass.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_geoxepi_observed` AS
+SELECT universe,regime,scheme,citing_year,
+ IF(origin_country=destination_country,'domestic','international') AS geo_mode,
+ IF(citing_subfield=cited_subfield,'same_subfield','different_subfield') AS epi_mode,
+ SUM(observed) AS citation_mass
+FROM `aiwriting-488923.schcom.geo5_full_flows`
+GROUP BY 1,2,3,4,5,6;
+
+-- Origin-specific reference slots by citing subfield and citation age,
+-- but NOT cited subfield. This is essential for the epistemic null.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_geoxepi_slots` AS
+SELECT universe,regime,scheme,citing_year,citation_age,
+ citing_subfield,origin_country,
+ SUM(observed) AS slots
+FROM `aiwriting-488923.schcom.geo5_full_flows`
+GROUP BY 1,2,3,4,5,6,7;
+
+-- Eligible citable supply by publication cohort, cited subfield and country,
+-- including uncited papers. All possible cited subfields are retained.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_geoxepi_supply` AS
+SELECT regime,scheme,pub_year,subfield_id,country,
+ SUM(supply_mass) AS supply_mass
+FROM `aiwriting-488923.schcom.geo5_full_supply`
+GROUP BY 1,2,3,4,5;
+
+-- ============================================================
+-- FIGURE 5: FAST GEOGRAPHICAL x EPISTEMIC NULL
+--
+-- Replaces the slow geo5_geoxepi_expected query.
+-- Uses existing materialized slots, supply and observed.
+-- Does not rescan raw OpenAlex citation edges.
+--
+-- IMPORTANT:
+-- q.supply_mass must be the same country-attributed
+-- eligible publication supply used in the original null.
+-- ============================================================
+
+-- STEP 1: Aggregate eligible supply at three levels.
+-- The original country/subfield supply is retained
+-- separately for the intersection lookup.
+
+CREATE TEMP TABLE supply_total AS
+SELECT
+  regime,
+  scheme,
+  pub_year,
+  SUM(supply_mass) AS total_supply
+FROM `aiwriting-488923.schcom.geo5_geoxepi_supply`
+GROUP BY 1,2,3;
+
+CREATE TEMP TABLE supply_country AS
+SELECT
+  regime,
+  scheme,
+  pub_year,
+  country,
+  SUM(supply_mass) AS country_supply
+FROM `aiwriting-488923.schcom.geo5_geoxepi_supply`
+GROUP BY 1,2,3,4;
+
+CREATE TEMP TABLE supply_subfield AS
+SELECT
+  regime,
+  scheme,
+  pub_year,
+  subfield_id,
+  SUM(supply_mass) AS subfield_supply
+FROM `aiwriting-488923.schcom.geo5_geoxepi_supply`
+GROUP BY 1,2,3,4;
+
+CREATE TEMP TABLE supply_intersection AS
+SELECT
+  regime,
+  scheme,
+  pub_year,
+  country,
+  subfield_id,
+  SUM(supply_mass) AS intersection_supply
+FROM `aiwriting-488923.schcom.geo5_geoxepi_supply`
+GROUP BY 1,2,3,4,5;
+
+-- STEP 2: Calculate expected mass using four lookups.
+-- No country x subfield expansion.
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.geo5_geoxepi_expected`
+AS
+
+WITH matched AS (
+  SELECT
+    s.universe,
+    s.regime,
+    s.scheme,
+    s.citing_year,
+    s.citation_age,
+    s.citing_subfield,
+    s.origin_country,
+    s.slots,
+
+    t.total_supply AS T,
+
+    COALESCE(c.country_supply, 0.0) AS C,
+
+    COALESCE(f.subfield_supply, 0.0) AS S,
+
+    COALESCE(i.intersection_supply, 0.0) AS I
+
+  FROM
+    `aiwriting-488923.schcom.geo5_geoxepi_slots` s
+
+  JOIN supply_total t
+    ON s.regime = t.regime
+   AND s.scheme = t.scheme
+   AND t.pub_year = s.citing_year - s.citation_age
+
+  LEFT JOIN supply_country c
+    ON s.regime = c.regime
+   AND s.scheme = c.scheme
+   AND c.pub_year = s.citing_year - s.citation_age
+   AND c.country = s.origin_country
+
+  LEFT JOIN supply_subfield f
+    ON s.regime = f.regime
+   AND s.scheme = f.scheme
+   AND f.pub_year = s.citing_year - s.citation_age
+   AND f.subfield_id = s.citing_subfield
+
+  LEFT JOIN supply_intersection i
+    ON s.regime = i.regime
+   AND s.scheme = i.scheme
+   AND i.pub_year = s.citing_year - s.citation_age
+   AND i.country = s.origin_country
+   AND i.subfield_id = s.citing_subfield
+
+  WHERE t.total_supply > 0
+),
+
+four_modes AS (
+  SELECT
+    universe,
+    regime,
+    scheme,
+    citing_year,
+
+    slots * SAFE_DIVIDE(I, T)
+      AS domestic_same,
+
+    slots * SAFE_DIVIDE(C - I, T)
+      AS domestic_different,
+
+    slots * SAFE_DIVIDE(S - I, T)
+      AS international_same,
+
+    slots * SAFE_DIVIDE(T - C - S + I, T)
+      AS international_different
+
+  FROM matched
+),
+
+long_format AS (
+  SELECT
+    universe,
+    regime,
+    scheme,
+    citing_year,
+    mode.geo_mode,
+    mode.epi_mode,
+    mode.expected_mass
+
+  FROM four_modes
+
+  CROSS JOIN UNNEST([
+    STRUCT(
+      'domestic' AS geo_mode,
+      'same_subfield' AS epi_mode,
+      domestic_same AS expected_mass
+    ),
+    STRUCT(
+      'domestic',
+      'different_subfield',
+      domestic_different
+    ),
+    STRUCT(
+      'international',
+      'same_subfield',
+      international_same
+    ),
+    STRUCT(
+      'international',
+      'different_subfield',
+      international_different
+    )
+  ]) AS mode
+)
+
+SELECT
+  universe,
+  regime,
+  scheme,
+  citing_year,
+  geo_mode,
+  epi_mode,
+  SUM(expected_mass) AS expected_mass
+
+FROM long_format
+GROUP BY 1,2,3,4,5,6;
+
+-- STEP 3: Rebuild observed/expected results.
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.geo5_geoxepi_results`
+AS
+
+SELECT
+  o.universe,
+  o.regime,
+  o.scheme,
+  o.citing_year,
+  o.geo_mode,
+  o.epi_mode,
+
+  o.citation_mass AS observed_mass,
+  e.expected_mass,
+
+  SAFE_DIVIDE(
+    o.citation_mass,
+    e.expected_mass
+  ) AS observed_expected_ratio
+
+FROM
+  `aiwriting-488923.schcom.geo5_geoxepi_observed` o
+
+JOIN
+  `aiwriting-488923.schcom.geo5_geoxepi_expected` e
+
+USING (
+  universe,
+  regime,
+  scheme,
+  citing_year,
+  geo_mode,
+  epi_mode
+);
+
+-- STEP 4: Validate mass reconciliation.
+-- Expected: ZERO ROWS.
+
+WITH validation AS (
+  SELECT
+    universe,
+    regime,
+    scheme,
+    citing_year,
+
+    SUM(observed_mass) AS observed_mass,
+    SUM(expected_mass) AS expected_mass
+
+  FROM
+    `aiwriting-488923.schcom.geo5_geoxepi_results`
+
+  GROUP BY 1,2,3,4
+)
+
+SELECT
+  *,
+  observed_mass - expected_mass AS mass_error
+
+FROM validation
+
+WHERE ABS(observed_mass - expected_mass)
+  > GREATEST(0.01, observed_mass * 1e-8);
+
+
+
+
+SELECT
+  citing_year,
+  geo_mode,
+  epi_mode,
+
+  ROUND(
+    100 * SAFE_DIVIDE(
+      observed_mass,
+      SUM(observed_mass) OVER (PARTITION BY citing_year)
+    ), 3
+  ) AS observed_pct,
+
+  ROUND(
+    100 * SAFE_DIVIDE(
+      expected_mass,
+      SUM(expected_mass) OVER (PARTITION BY citing_year)
+    ), 3
+  ) AS expected_pct,
+
+  ROUND(observed_expected_ratio, 4) AS oe_ratio
+
+FROM `aiwriting-488923.schcom.geo5_geoxepi_results`
+
+WHERE universe = 'CWTS_Core_Fixed26'
+  AND regime = 'english_cited'
+  AND scheme = 'fractional'
+
+ORDER BY citing_year, geo_mode, epi_mode;
+
+
+
+-- FIGURE 5 | GEO x EPISTEMIC FINAL ANALYSIS
+-- BigQuery Standard SQL. Reuses materialized geo5_full_flows,
+-- geo5_std_cells, geo5_std_reference, geo5_geoxepi_results.
+-- No raw OpenAlex scan and no country x subfield Cartesian join.
+-- Primary definitions: international = off-diagonal fractional country mass;
+-- epistemic = citing_subfield != cited_subfield.
+-- Four modes are defined on the SAME geographically attributed citation mass.
+
+-- A. Annual observed conditional shares and interaction odds ratio.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_geoxepi_conditional` AS
+WITH four AS (
+ SELECT universe,regime,scheme,citing_year,
+ SUM(IF(geo_mode='domestic' AND epi_mode='same_subfield',citation_mass,0)) AS ds,
+ SUM(IF(geo_mode='domestic' AND epi_mode='different_subfield',citation_mass,0)) AS dd,
+ SUM(IF(geo_mode='international' AND epi_mode='same_subfield',citation_mass,0)) AS fs,
+ SUM(IF(geo_mode='international' AND epi_mode='different_subfield',citation_mass,0)) AS fd
+ FROM `aiwriting-488923.schcom.geo5_geoxepi_observed`
+ GROUP BY 1,2,3,4
+)
+SELECT *,
+ 100*SAFE_DIVIDE(dd,dd+ds) AS domestic_cross_subfield_pct,
+ 100*SAFE_DIVIDE(fd,fd+fs) AS international_cross_subfield_pct,
+ 100*(SAFE_DIVIDE(fd,fd+fs)-SAFE_DIVIDE(dd,dd+ds)) AS conditional_difference_pp,
+ SAFE_DIVIDE(fd*ds,fs*dd) AS interaction_odds_ratio,
+ SAFE_DIVIDE(fs+fd,ds+dd+fs+fd)*100 AS international_share_pct
+FROM four;
+
+-- B. Fixed-composition standardization of four modes.
+-- Fix the citing-subfield x citation-age mix to 2010-2014 Fixed26/English/fractional.
+-- Do NOT fix cited subfield: doing so would condition away the epistemic outcome.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_geoxepi_origin_age_cells` AS
+SELECT universe,regime,scheme,citing_year,citing_subfield,citation_age,
+ SUM(IF(origin_country=destination_country AND citing_subfield=cited_subfield,observed,0)) AS ds,
+ SUM(IF(origin_country=destination_country AND citing_subfield!=cited_subfield,observed,0)) AS dd,
+ SUM(IF(origin_country!=destination_country AND citing_subfield=cited_subfield,observed,0)) AS fs,
+ SUM(IF(origin_country!=destination_country AND citing_subfield!=cited_subfield,observed,0)) AS fd,
+ SUM(observed) AS total_mass
+FROM `aiwriting-488923.schcom.geo5_full_flows`
+GROUP BY 1,2,3,4,5,6;
+
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_geoxepi_reference` AS
+SELECT citing_subfield,citation_age,
+ SAFE_DIVIDE(SUM(total_mass),SUM(SUM(total_mass)) OVER()) AS reference_weight
+FROM `aiwriting-488923.schcom.geo5_geoxepi_origin_age_cells`
+WHERE universe='CWTS_Core_Fixed26' AND regime='english_cited'
+ AND scheme='fractional' AND citing_year BETWEEN 2010 AND 2014
+GROUP BY 1,2;
+
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_geoxepi_standardized` AS
+WITH matched AS (
+ SELECT c.*,r.reference_weight
+ FROM `aiwriting-488923.schcom.geo5_geoxepi_origin_age_cells` c
+ JOIN `aiwriting-488923.schcom.geo5_geoxepi_reference` r
+ USING(citing_subfield,citation_age)
+ WHERE c.total_mass>0
+), summed AS (
+ SELECT universe,regime,scheme,citing_year,
+ SUM(reference_weight) AS common_support,
+ SUM(reference_weight*SAFE_DIVIDE(ds,total_mass)) AS ds_w,
+ SUM(reference_weight*SAFE_DIVIDE(dd,total_mass)) AS dd_w,
+ SUM(reference_weight*SAFE_DIVIDE(fs,total_mass)) AS fs_w,
+ SUM(reference_weight*SAFE_DIVIDE(fd,total_mass)) AS fd_w
+ FROM matched GROUP BY 1,2,3,4
+)
+SELECT *,
+ 100*SAFE_DIVIDE(dd_w,dd_w+ds_w) AS standardized_domestic_cross_pct,
+ 100*SAFE_DIVIDE(fd_w,fd_w+fs_w) AS standardized_international_cross_pct,
+ 100*(SAFE_DIVIDE(fd_w,fd_w+fs_w)-SAFE_DIVIDE(dd_w,dd_w+ds_w)) AS standardized_difference_pp,
+ SAFE_DIVIDE(fd_w*ds_w,fs_w*dd_w) AS standardized_interaction_or,
+ 100*SAFE_DIVIDE(fs_w+fd_w,ds_w+dd_w+fs_w+fd_w) AS standardized_international_pct
+FROM summed;
+
+-- C. Field-pair/age opportunity-adjusted geographical association.
+-- This does NOT test cross-subfield frequency against a random global supply null.
+-- Instead, within each OBSERVED citing/cited subfield and age cell, compare
+-- international citation share with N1's supply-based expected international share.
+-- Aggregate cells by same/different subfield and compare international
+-- observed/expected ratios. This preserves the actual field-transition mix.
+-- The ratio-of-ratios compares geographical recognition conditional on
+-- epistemic relationship; it is NOT an adjusted cross-subfield odds ratio.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_geoxepi_fieldpair_benchmark` AS
+WITH pair AS (
+ SELECT universe,regime,scheme,citing_year,
+ IF(citing_subfield=cited_subfield,'same_subfield','different_subfield') AS epi_mode,
+ SUM(foreign_mass) AS observed_international,
+ SUM(n1_foreign_mass) AS expected_international,
+ SUM(total_mass) AS total_mass
+ FROM `aiwriting-488923.schcom.geo5_std_cells`
+ GROUP BY 1,2,3,4,5
+), wide AS (
+ SELECT universe,regime,scheme,citing_year,
+ MAX(IF(epi_mode='same_subfield',SAFE_DIVIDE(observed_international,expected_international),NULL)) AS same_oe,
+ MAX(IF(epi_mode='different_subfield',SAFE_DIVIDE(observed_international,expected_international),NULL)) AS different_oe,
+ MAX(IF(epi_mode='same_subfield',observed_international,NULL)) AS same_observed,
+ MAX(IF(epi_mode='different_subfield',observed_international,NULL)) AS different_observed
+ FROM pair GROUP BY 1,2,3,4
+)
+SELECT *,SAFE_DIVIDE(different_oe,same_oe) AS fieldpair_geographic_ratio_of_ratios
+FROM wide;
+
+-- D. Combine all estimates for direct review across 27 specifications x 21 years.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_geoxepi_final_review` AS
+SELECT a.universe,a.regime,a.scheme,a.citing_year,
+ a.domestic_cross_subfield_pct,a.international_cross_subfield_pct,
+ a.conditional_difference_pp,a.interaction_odds_ratio,
+ a.international_share_pct,
+ b.common_support,b.standardized_domestic_cross_pct,
+ b.standardized_international_cross_pct,b.standardized_difference_pp,
+ b.standardized_interaction_or,b.standardized_international_pct,
+ c.same_oe,c.different_oe,c.fieldpair_geographic_ratio_of_ratios
+FROM `aiwriting-488923.schcom.geo5_geoxepi_conditional` a
+JOIN `aiwriting-488923.schcom.geo5_geoxepi_standardized` b
+USING(universe,regime,scheme,citing_year)
+LEFT JOIN `aiwriting-488923.schcom.geo5_geoxepi_fieldpair_benchmark` c
+USING(universe,regime,scheme,citing_year);
+
+-- E. Validation 1: standardized reference weights sum to 1.
+ASSERT (
+ SELECT ABS(SUM(reference_weight)-1)<1e-8
+ FROM `aiwriting-488923.schcom.geo5_geoxepi_reference`
+) AS 'Reference weights do not sum to one';
+
+-- Validation 2: observed four-mode mass agrees with observed flow mass.
+ASSERT (
+ WITH a AS (
+  SELECT universe,regime,scheme,citing_year,SUM(citation_mass) AS mass
+  FROM `aiwriting-488923.schcom.geo5_geoxepi_observed` GROUP BY 1,2,3,4
+ ), b AS (
+  SELECT universe,regime,scheme,citing_year,SUM(observed) AS mass
+  FROM `aiwriting-488923.schcom.geo5_full_flows` GROUP BY 1,2,3,4
+ )
+ SELECT COUNTIF(ABS(a.mass-b.mass)>GREATEST(0.01,b.mass*1e-8))=0
+ FROM a JOIN b USING(universe,regime,scheme,citing_year)
+) AS 'Four-mode observed mass mismatch';
+
+-- Validation 3: support must be reported and nonzero.
+ASSERT (
+ SELECT COUNTIF(common_support IS NULL OR common_support<=0)=0
+ FROM `aiwriting-488923.schcom.geo5_geoxepi_final_review`
+) AS 'Missing common support';
+
+-- Final preview: selected years, all three universes, primary cited regime.
+SELECT universe,scheme,citing_year,
+ ROUND(domestic_cross_subfield_pct,2) AS domestic_cross_pct,
+ ROUND(international_cross_subfield_pct,2) AS international_cross_pct,
+ ROUND(interaction_odds_ratio,3) AS raw_or,
+ ROUND(standardized_interaction_or,3) AS standardized_or,
+ ROUND(100*common_support,2) AS support_pct,
+ ROUND(fieldpair_geographic_ratio_of_ratios,3) AS fieldpair_geographic_ratio_of_ratios
+FROM `aiwriting-488923.schcom.geo5_geoxepi_final_review`
+WHERE regime='english_cited' AND citing_year IN (2005,2015,2025)
+ORDER BY universe,scheme,citing_year;
+
+
+
+-- Figure 5: N3 regional affinity, using ONLY materialized geo5_full_flows.
+-- 2021-2025, English cited, Fixed26, fractional. No raw OpenAlex scan.
+-- Each field-pair/citation-age/year stratum preserves observed origin and
+-- destination REGION marginals. This is NOT a citable-supply recognition null.
+-- Region assignment is an explicit analysis convention. Audit 'Other' mass.
+CREATE OR REPLACE TABLE `aiwriting-488923.schcom.geo5_n3_regional_cells` AS
+WITH code_map AS (
+ SELECT country,
+ CASE
+ WHEN country IN UNNEST(['US','CA','GL','BM']) THEN 'North America'
+ WHEN country IN UNNEST(['MX','GT','BZ','SV','HN','NI','CR','PA','CU','HT','DO','JM','BS','BB','TT','AG','DM','GD','KN','LC','VC','CO','VE','GY','SR','EC','PE','BO','BR','PY','UY','AR','CL','FK','AW','CW','BQ','SX']) THEN 'Latin America'
+ WHEN country IN UNNEST(['GB','IE','FR','DE','NL','BE','LU','CH','AT','IT','ES','PT','DK','NO','SE','FI','IS','EE','LV','LT','PL','CZ','SK','HU','SI','HR','BA','RS','ME','XK','AL','MK','GR','BG','RO','MD','UA','BY','RU','CY','MT','AD','MC','SM','VA','LI']) THEN 'Europe'
+ WHEN country IN UNNEST(['DZ','MA','TN','LY','EG','SD','SS','ET','ER','DJ','SO','KE','UG','TZ','RW','BI','CD','CG','GA','GQ','CM','CF','TD','NE','NG','BJ','TG','GH','CI','LR','SL','GN','GW','GM','SN','MR','ML','BF','CV','ST','AO','ZM','ZW','MW','MZ','NA','BW','ZA','LS','SZ','MG','MU','SC','KM']) THEN 'Africa'
+ WHEN country IN UNNEST(['TR','GE','AM','AZ','IL','PS','JO','LB','SY','IQ','IR','KW','SA','BH','QA','AE','OM','YE','AF']) THEN 'West Asia'
+ WHEN country IN UNNEST(['CN','HK','MO','TW','JP','KR','KP','MN','IN','PK','BD','NP','BT','LK','MV','MM','TH','LA','KH','VN','MY','SG','ID','PH','BN','TL','KZ','UZ','TM','KG','TJ']) THEN 'South & East Asia'
+ WHEN country IN UNNEST(['AU','NZ','PG','FJ','SB','VU','NC','PF','WS','TO','KI','FM','MH','PW','NR','TV','GU','AS','MP','CK','NU']) THEN 'Oceania'
+ ELSE 'Other' END AS region
+ FROM (SELECT DISTINCT country FROM `aiwriting-488923.schcom.geo5_full_supply`
+       WHERE regime='english_cited' AND scheme='fractional'
+         AND pub_year BETWEEN 2016 AND 2024)
+
+), region_flow AS (
+ SELECT f.citing_year,f.citing_subfield,f.cited_subfield,f.citation_age,
+        COALESCE(a.region,'Other') AS origin_region,COALESCE(b.region,'Other') AS destination_region,
+        SUM(f.observed) AS observed
+ FROM `aiwriting-488923.schcom.geo5_full_flows` f
+ LEFT JOIN code_map a ON f.origin_country=a.country
+ LEFT JOIN code_map b ON f.destination_country=b.country
+ WHERE f.universe='CWTS_Core_Fixed26' AND f.regime='english_cited'
+   AND f.scheme='fractional' AND f.citing_year BETWEEN 2021 AND 2025
+ GROUP BY 1,2,3,4,5,6
+), marg AS (
+ SELECT *,
+ SUM(observed) OVER(PARTITION BY citing_year,citing_subfield,cited_subfield,citation_age,origin_region) AS origin_total,
+ SUM(observed) OVER(PARTITION BY citing_year,citing_subfield,cited_subfield,citation_age,destination_region) AS destination_total,
+ SUM(observed) OVER(PARTITION BY citing_year,citing_subfield,cited_subfield,citation_age) AS stratum_total
+ FROM region_flow
+), all_pairs AS (
+ SELECT a.citing_year,a.citing_subfield,a.cited_subfield,a.citation_age,
+        a.origin_region,b.destination_region,
+        a.origin_total,b.destination_total,a.stratum_total
+ FROM (SELECT DISTINCT citing_year,citing_subfield,cited_subfield,citation_age,origin_region,origin_total,stratum_total FROM marg) a
+ JOIN (SELECT DISTINCT citing_year,citing_subfield,cited_subfield,citation_age,destination_region,destination_total FROM marg) b
+ USING(citing_year,citing_subfield,cited_subfield,citation_age)
+)
+SELECT p.*,COALESCE(m.observed,0.0) AS observed,
+ SAFE_DIVIDE(p.origin_total*p.destination_total,p.stratum_total) AS expected
+FROM all_pairs p LEFT JOIN region_flow m
+USING(citing_year,citing_subfield,cited_subfield,citation_age,origin_region,destination_region);
+
+-- Output CSV for Python visualization (save as /content/figure5_n3_region_matrix.csv).
+SELECT origin_region,destination_region,
+ SUM(observed) AS observed,SUM(expected) AS expected,
+ LOG(SAFE_DIVIDE(SUM(observed),SUM(expected)),2) AS log2_oe
+FROM `aiwriting-488923.schcom.geo5_n3_regional_cells`
+WHERE origin_region!='Other' AND destination_region!='Other'
+GROUP BY 1,2 ORDER BY 1,2;
+
+-- Coverage diagnostic: do not interpret without checking excluded 'Other'.
+SELECT ROUND(100*SAFE_DIVIDE(SUM(IF(origin_region='Other' OR destination_region='Other',observed,0)),SUM(observed)),4) AS pct_flow_other
+FROM `aiwriting-488923.schcom.geo5_n3_regional_cells`;
+
+
+
+
+-- Figure 5: English-cited exclusive citation edges
+-- Uses cached tables only. No raw OpenAlex scan.
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.geo5_exclusive_english_edges`
+CLUSTER BY citing_year, citing_subfield
+AS
+
+SELECT
+  e.*
+
+FROM
+  `aiwriting-488923.schcom.geo5_full_exclusive_edges` e
+
+WHERE
+  e.universe = 'CWTS_Core_Fixed26'
+
+  AND EXISTS (
+    SELECT 1
+    FROM `aiwriting-488923.schcom.geo5_full_citable` c
+    WHERE c.work_id = e.cited_work_id
+      AND c.pub_year = e.cited_year
+      AND c.subfield_id = e.cited_subfield
+      AND c.regime = 'english_cited'
+  );
+
+
