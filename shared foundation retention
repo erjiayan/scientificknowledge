@@ -1,0 +1,1718 @@
+
+-- ============================================================
+-- FIGURE 3: SFR FULL LONGITUDINAL ANALYSIS
+-- STAGE 1: ELIGIBILITY AND COMMON SUPPORT
+--
+-- 2000-2025
+-- All / CWTS_Core / CWTS_Core_Fixed26
+-- 40 papers x 20 classified references
+--
+-- No reference-edge expansion in this stage.
+-- ============================================================
+
+-- STEP 1: Identify eligible citing papers.
+-- n_valid_field_refs is used as an initial eligibility
+-- filter; actual classified reference counts will be
+-- verified before sampling.
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.sfr26_eligible_papers`
+CLUSTER BY pub_year, subfield_id AS
+
+SELECT
+  p.work_id,
+  p.pub_year,
+  p.field_id,
+  p.subfield_id,
+  p.source_id,
+  p.is_cwts_core,
+
+  COALESCE(p.is_cwts_core, FALSE)
+    AND COALESCE(sp.in_panel_26, FALSE)
+    AS in_fixed26,
+
+  p.n_valid_field_refs,
+
+  FARM_FINGERPRINT(
+    CONCAT(p.work_id, '|sfr26_v1')
+  ) AS sample_key
+
+FROM `aiwriting-488923.schcom.paper_metrics` p
+
+LEFT JOIN `aiwriting-488923.schcom.source_panel` sp
+  ON p.source_id = sp.source_id
+
+WHERE p.pub_year BETWEEN 2000 AND 2025
+  AND p.subfield_id IS NOT NULL
+  AND p.n_valid_field_refs >= 20;
+
+-- STEP 2: Count eligible papers by universe and cell.
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.sfr26_cell_eligibility`
+CLUSTER BY universe, pub_year AS
+
+WITH expanded AS (
+  SELECT
+    universe,
+    p.pub_year,
+    p.subfield_id,
+    p.work_id
+
+  FROM `aiwriting-488923.schcom.sfr26_eligible_papers` p,
+
+  UNNEST(
+    ARRAY_CONCAT(
+      ['All'],
+      IF(
+        COALESCE(p.is_cwts_core, FALSE),
+        ['CWTS_Core'],
+        []
+      ),
+      IF(
+        p.in_fixed26,
+        ['CWTS_Core_Fixed26'],
+        []
+      )
+    )
+  ) AS universe
+)
+
+SELECT
+  universe,
+  pub_year,
+  subfield_id,
+  COUNT(DISTINCT work_id) AS n_eligible_papers
+
+FROM expanded
+GROUP BY 1,2,3;
+
+-- STEP 3: Identify subfields with >=40 eligible papers
+-- in every one of the 78 universe-year combinations.
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.sfr26_common_support`
+AS
+
+SELECT
+  subfield_id,
+  COUNT(*) AS n_supported_cells,
+  MIN(n_eligible_papers) AS min_eligible_papers,
+  MAX(n_eligible_papers) AS max_eligible_papers
+
+FROM `aiwriting-488923.schcom.sfr26_cell_eligibility`
+
+WHERE universe IN (
+  'All',
+  'CWTS_Core',
+  'CWTS_Core_Fixed26'
+)
+AND pub_year BETWEEN 2000 AND 2025
+
+GROUP BY subfield_id
+
+HAVING COUNT(*) = 78
+   AND MIN(n_eligible_papers) >= 40;
+
+-- STEP 4: Overall common-support summary.
+
+SELECT
+  COUNT(*) AS n_common_subfields,
+  MIN(min_eligible_papers) AS minimum_cell_size,
+  MAX(max_eligible_papers) AS maximum_cell_size,
+  COUNT(*) * 26 * 40 AS papers_per_universe,
+  COUNT(*) * 26 * 40 * 20
+    AS references_per_universe
+
+FROM `aiwriting-488923.schcom.sfr26_common_support`;
+
+-- STEP 5: Annual eligibility diagnostics.
+
+SELECT
+  e.universe,
+  e.pub_year,
+
+  COUNT(*) AS n_subfields_with_eligible_papers,
+
+  COUNTIF(e.n_eligible_papers >= 40)
+    AS n_subfields_ge40,
+
+  COUNTIF(s.subfield_id IS NOT NULL)
+    AS n_common_support_subfields,
+
+  SUM(
+    IF(s.subfield_id IS NOT NULL,
+       e.n_eligible_papers, 0)
+  ) AS n_eligible_in_common_support,
+
+  MIN(
+    IF(s.subfield_id IS NOT NULL,
+       e.n_eligible_papers, NULL)
+  ) AS min_common_support_cell_size
+
+FROM `aiwriting-488923.schcom.sfr26_cell_eligibility` e
+
+LEFT JOIN
+  `aiwriting-488923.schcom.sfr26_common_support` s
+USING (subfield_id)
+
+GROUP BY e.universe, e.pub_year
+ORDER BY e.universe, e.pub_year;
+
+
+
+-- ============================================================
+-- FIGURE 3: SFR FULL LONGITUDINAL ANALYSIS
+-- STAGE 2: CANDIDATE PAPERS AND REFERENCE VALIDATION
+--
+-- 2000-2025
+-- All / CWTS_Core / CWTS_Core_Fixed26
+-- Up to 80 candidate papers per cell
+--
+-- Inputs:
+--   sfr26_eligible_papers
+--   sfr26_common_support
+--   papers_base
+--   cited_work_lookup
+-- ============================================================
+
+-- STEP 1: Expand eligible papers into journal universes.
+-- Select up to 80 candidates per subfield-year-universe.
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.sfr26_candidate_papers`
+CLUSTER BY pub_year, subfield_id AS
+
+WITH expanded AS (
+  SELECT
+    universe,
+    p.work_id,
+    p.pub_year,
+    p.field_id,
+    p.subfield_id,
+    p.sample_key
+  FROM `aiwriting-488923.schcom.sfr26_eligible_papers` p
+  JOIN `aiwriting-488923.schcom.sfr26_common_support` s
+    USING (subfield_id)
+  CROSS JOIN UNNEST(
+    ARRAY_CONCAT(
+      ['All'],
+      IF(
+        COALESCE(p.is_cwts_core, FALSE),
+        ['CWTS_Core'],
+        []
+      ),
+      IF(
+        p.in_fixed26,
+        ['CWTS_Core_Fixed26'],
+        []
+      )
+    )
+  ) AS universe
+)
+
+SELECT
+  universe,
+  work_id,
+  pub_year,
+  field_id,
+  subfield_id
+FROM expanded
+QUALIFY ROW_NUMBER() OVER (
+  PARTITION BY universe, pub_year, subfield_id
+  ORDER BY sample_key, work_id
+) <= 80;
+
+-- STEP 2: Retrieve actual deduplicated references.
+-- Join the sampled candidate IDs to papers_base.
+-- Attach the cited field from cited_work_lookup.
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.sfr26_candidate_edges`
+CLUSTER BY pub_year, cited_field_id AS
+
+WITH candidate_ids AS (
+  SELECT DISTINCT work_id
+  FROM `aiwriting-488923.schcom.sfr26_candidate_papers`
+),
+
+candidate_refs AS (
+  SELECT
+    p.work_id,
+    cited_work_id
+  FROM `aiwriting-488923.schcom.papers_base` p
+  JOIN candidate_ids c
+    USING (work_id)
+  CROSS JOIN UNNEST(p.referenced_works_dedup)
+    AS cited_work_id
+  WHERE cited_work_id IS NOT NULL
+),
+
+classified AS (
+  SELECT DISTINCT
+    r.work_id,
+    r.cited_work_id,
+    l.cited_field_id
+  FROM candidate_refs r
+  JOIN `aiwriting-488923.schcom.cited_work_lookup` l
+    ON r.cited_work_id = l.cited_work_id
+  WHERE l.cited_field_id IS NOT NULL
+)
+
+SELECT
+  p.universe,
+  p.pub_year,
+  p.subfield_id,
+  p.work_id,
+  c.cited_field_id,
+  c.cited_work_id
+FROM classified c
+JOIN `aiwriting-488923.schcom.sfr26_candidate_papers` p
+  USING (work_id);
+
+-- STEP 3: Count verified classified references per paper.
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.sfr26_verified_papers`
+CLUSTER BY universe, pub_year AS
+
+SELECT
+  universe,
+  pub_year,
+  subfield_id,
+  work_id,
+  COUNT(*) AS n_verified_refs
+FROM `aiwriting-488923.schcom.sfr26_candidate_edges`
+GROUP BY 1,2,3,4;
+
+-- STEP 4: Verify eligibility for the fixed 40 x 20 design.
+
+WITH cell_counts AS (
+  SELECT
+    universe,
+    pub_year,
+    subfield_id,
+    COUNTIF(n_verified_refs >= 20)
+      AS n_verified_eligible
+  FROM `aiwriting-488923.schcom.sfr26_verified_papers`
+  GROUP BY 1,2,3
+),
+
+summary AS (
+  SELECT
+    universe,
+    pub_year,
+    COUNT(*) AS n_subfields_checked,
+    COUNTIF(n_verified_eligible >= 40)
+      AS n_subfields_ge40,
+    MIN(n_verified_eligible)
+      AS min_verified_eligible,
+    SUM(n_verified_eligible)
+      AS total_verified_eligible
+  FROM cell_counts
+  GROUP BY 1,2
+)
+
+SELECT *
+FROM summary
+ORDER BY universe, pub_year;
+
+-- STEP 5: Identify any cells that fail verification.
+
+WITH verified AS (
+  SELECT
+    universe,
+    pub_year,
+    subfield_id,
+    COUNTIF(n_verified_refs >= 20)
+      AS n_verified_eligible
+  FROM `aiwriting-488923.schcom.sfr26_verified_papers`
+  GROUP BY 1,2,3
+),
+
+expected_cells AS (
+  SELECT
+    u AS universe,
+    y AS pub_year,
+    s.subfield_id
+  FROM `aiwriting-488923.schcom.sfr26_common_support` s
+  CROSS JOIN UNNEST([
+    'All',
+    'CWTS_Core',
+    'CWTS_Core_Fixed26'
+  ]) AS u
+  CROSS JOIN UNNEST(
+    GENERATE_ARRAY(2000,2025)
+  ) AS y
+)
+
+SELECT
+  e.universe,
+  e.pub_year,
+  e.subfield_id,
+  COALESCE(v.n_verified_eligible,0)
+    AS n_verified_eligible
+FROM expected_cells e
+LEFT JOIN verified v
+  USING (universe,pub_year,subfield_id)
+WHERE COALESCE(v.n_verified_eligible,0) < 40
+ORDER BY universe,pub_year,subfield_id;
+
+
+-- ============================================================
+-- FIGURE 3: SFR FULL LONGITUDINAL PANEL
+-- 2000-2025 | 213 subfields | 3 universes
+-- 40 papers x 20 references x 10 repetitions
+-- ============================================================
+
+-- STEP 1: Select 40 verified papers per cell and repetition.
+
+CREATE TEMP TABLE selected_papers AS
+WITH eligible AS (
+  SELECT
+    universe, pub_year, subfield_id, work_id
+  FROM `aiwriting-488923.schcom.sfr26_verified_papers`
+  WHERE n_verified_refs >= 20
+),
+ranked AS (
+  SELECT
+    repetition,
+    e.*,
+    ROW_NUMBER() OVER (
+      PARTITION BY
+        repetition, universe, pub_year, subfield_id
+      ORDER BY
+        FARM_FINGERPRINT(CONCAT(
+          work_id, '|sfr26_paper_v1|',
+          CAST(repetition AS STRING)
+        )),
+        work_id
+    ) AS rn
+  FROM eligible e
+  CROSS JOIN UNNEST(GENERATE_ARRAY(1,10))
+    AS repetition
+)
+SELECT
+  repetition, universe, pub_year, subfield_id, work_id
+FROM ranked
+WHERE rn <= 40;
+
+-- STEP 2: Select 20 classified references per paper.
+
+CREATE TEMP TABLE sampled_edges AS
+WITH ranked AS (
+  SELECT
+    p.repetition,
+    e.universe,
+    e.pub_year,
+    e.subfield_id,
+    e.work_id,
+    e.cited_field_id,
+    e.cited_work_id,
+    ROW_NUMBER() OVER (
+      PARTITION BY
+        p.repetition, e.universe, e.pub_year, e.work_id
+      ORDER BY
+        FARM_FINGERPRINT(CONCAT(
+          e.cited_work_id, '|sfr26_ref_v1|',
+          CAST(p.repetition AS STRING)
+        )),
+        e.cited_work_id
+    ) AS rn
+  FROM selected_papers p
+  JOIN `aiwriting-488923.schcom.sfr26_candidate_edges` e
+    USING (universe, pub_year, subfield_id, work_id)
+)
+SELECT
+  repetition, universe, pub_year, subfield_id,
+  work_id, cited_field_id, cited_work_id
+FROM ranked
+WHERE rn <= 20;
+
+-- STEP 3: Assert exact balanced sample sizes.
+
+ASSERT (
+  SELECT COUNT(*) = 132912000
+  FROM sampled_edges
+) AS 'Incorrect total number of sampled reference edges';
+
+ASSERT (
+  SELECT COUNT(*) = 166140
+  FROM (
+    SELECT
+      repetition, universe, pub_year, subfield_id,
+      COUNT(DISTINCT work_id) AS n_papers,
+      COUNT(*) AS n_edges
+    FROM sampled_edges
+    GROUP BY 1,2,3,4
+    HAVING n_papers = 40 AND n_edges = 800
+  )
+) AS 'At least one subfield-year sample is not balanced';
+
+-- STEP 4: Calculate observed and expected sharing.
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.sfr26_results`
+CLUSTER BY universe, pub_year, subfield_id AS
+
+WITH paper_field AS (
+  SELECT
+    repetition, universe, pub_year, subfield_id,
+    cited_field_id, work_id, COUNT(*) AS r
+  FROM sampled_edges
+  GROUP BY 1,2,3,4,5,6
+),
+
+subfield_field AS (
+  SELECT
+    repetition, universe, pub_year, subfield_id,
+    cited_field_id,
+    SUM(r) AS R_sf,
+    SUM(r*r) AS sum_r2
+  FROM paper_field
+  GROUP BY 1,2,3,4,5
+),
+
+work_field AS (
+  SELECT
+    repetition, universe, pub_year, cited_field_id,
+    cited_work_id, COUNT(*) AS d
+  FROM sampled_edges
+  GROUP BY 1,2,3,4,5
+),
+
+field_null AS (
+  SELECT
+    repetition, universe, pub_year, cited_field_id,
+    SAFE_DIVIDE(
+      SUM(d*(d-1)),
+      SUM(d)*(SUM(d)-1)
+    ) AS q_f
+  FROM work_field
+  GROUP BY 1,2,3,4
+),
+
+expected AS (
+  SELECT
+    s.repetition, s.universe, s.pub_year, s.subfield_id,
+    SUM(
+      (s.R_sf*s.R_sf-s.sum_r2)/2
+      * COALESCE(f.q_f,0)
+    ) AS expected_pairs
+  FROM subfield_field s
+  JOIN field_null f
+    USING (
+      repetition, universe, pub_year, cited_field_id
+    )
+  GROUP BY 1,2,3,4
+),
+
+observed_degrees AS (
+  SELECT
+    repetition, universe, pub_year, subfield_id,
+    cited_work_id, COUNT(*) AS d
+  FROM sampled_edges
+  GROUP BY 1,2,3,4,5
+),
+
+observed AS (
+  SELECT
+    repetition, universe, pub_year, subfield_id,
+    SUM(d*(d-1)/2) AS observed_pairs
+  FROM observed_degrees
+  GROUP BY 1,2,3,4
+)
+
+SELECT
+  o.repetition,
+  o.universe,
+  o.pub_year,
+  o.subfield_id,
+  40 AS n_papers,
+  800 AS n_reference_edges,
+  o.observed_pairs,
+  e.expected_pairs,
+
+  o.observed_pairs / 780.0 AS observed_overlap,
+  e.expected_pairs / 780.0 AS expected_overlap,
+
+  (o.observed_pairs-e.expected_pairs)/780.0
+    AS sfr_excess,
+
+  SAFE_DIVIDE(o.observed_pairs,e.expected_pairs)
+    AS sfr_ratio
+
+FROM observed o
+JOIN expected e
+  USING (repetition,universe,pub_year,subfield_id);
+
+-- STEP 5: Save annual summaries.
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.sfr26_annual`
+AS
+
+WITH repetition_year AS (
+  SELECT
+    repetition,
+    universe,
+    pub_year,
+    COUNT(*) AS n_subfields,
+    AVG(observed_overlap) AS observed,
+    AVG(expected_overlap) AS expected,
+    AVG(sfr_excess) AS sfr_excess,
+    SAFE_DIVIDE(
+      SUM(observed_pairs),
+      SUM(expected_pairs)
+    ) AS pooled_ratio
+  FROM `aiwriting-488923.schcom.sfr26_results`
+  GROUP BY 1,2,3
+)
+
+SELECT
+  universe,
+  pub_year,
+  MIN(n_subfields) AS n_subfields,
+  AVG(observed) AS mean_observed,
+  AVG(expected) AS mean_expected,
+  AVG(sfr_excess) AS mean_sfr_excess,
+  STDDEV_SAMP(sfr_excess) AS sd_repetitions,
+  AVG(pooled_ratio) AS mean_pooled_ratio
+FROM repetition_year
+GROUP BY universe,pub_year;
+
+-- STEP 6: Display 26-year trajectories.
+
+SELECT
+  universe,
+  pub_year,
+  n_subfields,
+  ROUND(mean_observed,5) AS observed,
+  ROUND(mean_expected,5) AS expected,
+  ROUND(mean_sfr_excess,5) AS sfr_excess,
+  ROUND(sd_repetitions,5) AS sampling_sd,
+  ROUND(mean_pooled_ratio,3) AS pooled_ratio
+FROM `aiwriting-488923.schcom.sfr26_annual`
+ORDER BY universe,pub_year;
+
+
+
+
+-- ============================================================
+-- FIGURE 3: SFR PAIRED SUBFIELD INFERENCE
+-- 213 common-support subfields
+-- Uses existing compact SFR results
+-- ============================================================
+
+WITH subfield_year AS (
+  SELECT
+    universe,
+    pub_year,
+    subfield_id,
+    AVG(sfr_excess) AS sfr
+  FROM `aiwriting-488923.schcom.sfr26_results`
+  GROUP BY 1,2,3
+),
+
+paired AS (
+  SELECT
+    universe,
+    subfield_id,
+    MAX(IF(pub_year = 2000, sfr, NULL)) AS sfr_2000,
+    MAX(IF(pub_year = 2012, sfr, NULL)) AS sfr_2012,
+    MAX(IF(pub_year = 2025, sfr, NULL)) AS sfr_2025
+  FROM subfield_year
+  GROUP BY 1,2
+),
+
+changes AS (
+  SELECT
+    *,
+    sfr_2025 - sfr_2000 AS delta_2000_2025,
+    sfr_2012 - sfr_2000 AS delta_2000_2012,
+    sfr_2025 - sfr_2012 AS delta_2012_2025
+  FROM paired
+  WHERE sfr_2000 IS NOT NULL
+    AND sfr_2012 IS NOT NULL
+    AND sfr_2025 IS NOT NULL
+)
+
+SELECT
+  universe,
+  COUNT(*) AS n_subfields,
+
+  ROUND(AVG(delta_2000_2025), 5)
+    AS mean_change,
+
+  ROUND(
+    STDDEV_SAMP(delta_2000_2025)
+    / SQRT(COUNT(*)), 5
+  ) AS se_change,
+
+  ROUND(
+    AVG(delta_2000_2025)
+    - 1.96 * STDDEV_SAMP(delta_2000_2025)
+      / SQRT(COUNT(*)), 5
+  ) AS ci_lower,
+
+  ROUND(
+    AVG(delta_2000_2025)
+    + 1.96 * STDDEV_SAMP(delta_2000_2025)
+      / SQRT(COUNT(*)), 5
+  ) AS ci_upper,
+
+  COUNTIF(delta_2000_2025 < 0)
+    AS n_declining,
+
+  ROUND(
+    100 * COUNTIF(delta_2000_2025 < 0)
+    / COUNT(*), 1
+  ) AS pct_declining,
+
+  ROUND(AVG(delta_2000_2012), 5)
+    AS early_change,
+
+  ROUND(AVG(delta_2012_2025), 5)
+    AS late_change
+
+FROM changes
+GROUP BY universe
+ORDER BY universe;
+
+
+
+
+
+-- ============================================================
+-- FIGURE 3: KCI-SFR JOINT ANALYSIS
+-- 2000-2025 | All / Core / Fixed26
+-- Uses final exact-null KCI and balanced SFR
+-- ============================================================
+
+-- STEP 1: Average SFR across sampling repetitions.
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.sfr26_subfield_year`
+CLUSTER BY universe, pub_year AS
+
+SELECT
+  universe,
+  pub_year,
+  subfield_id,
+  AVG(sfr_excess) AS sfr_excess,
+  AVG(observed_overlap) AS sfr_observed,
+  AVG(expected_overlap) AS sfr_expected
+FROM `aiwriting-488923.schcom.sfr26_results`
+GROUP BY 1,2,3;
+
+-- STEP 2: Join to exact-null KCI.
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.kci_sfr_joint_panel`
+CLUSTER BY universe, pub_year AS
+
+SELECT
+  s.universe,
+  s.pub_year,
+  s.subfield_id,
+  s.sfr_excess,
+  s.sfr_observed,
+  s.sfr_expected,
+
+  k.excess_kci,
+  k.excess_kci_normalized
+
+FROM `aiwriting-488923.schcom.sfr26_subfield_year` s
+
+JOIN `aiwriting-488923.schcom.kci_exact_null` k
+  USING (universe, pub_year, subfield_id)
+
+WHERE k.excess_kci IS NOT NULL;
+
+-- STEP 3: Confirm matched support.
+
+SELECT
+  universe,
+  COUNT(*) AS n_cells,
+  COUNT(DISTINCT subfield_id) AS n_subfields,
+  COUNT(DISTINCT pub_year) AS n_years
+FROM `aiwriting-488923.schcom.kci_sfr_joint_panel`
+GROUP BY universe
+ORDER BY universe;
+
+-- STEP 4: Paired changes.
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.kci_sfr_paired_changes`
+AS
+
+WITH wide AS (
+  SELECT
+    universe,
+    subfield_id,
+
+    MAX(IF(pub_year = 2000,
+      excess_kci, NULL)) AS kci_2000,
+
+    MAX(IF(pub_year = 2025,
+      excess_kci, NULL)) AS kci_2025,
+
+    MAX(IF(pub_year = 2000,
+      sfr_excess, NULL)) AS sfr_2000,
+
+    MAX(IF(pub_year = 2025,
+      sfr_excess, NULL)) AS sfr_2025
+
+  FROM `aiwriting-488923.schcom.kci_sfr_joint_panel`
+  GROUP BY 1,2
+)
+
+SELECT
+  universe,
+  subfield_id,
+  kci_2025 - kci_2000 AS delta_kci,
+  sfr_2025 - sfr_2000 AS delta_sfr
+FROM wide
+WHERE kci_2000 IS NOT NULL
+  AND kci_2025 IS NOT NULL
+  AND sfr_2000 IS NOT NULL
+  AND sfr_2025 IS NOT NULL;
+
+-- STEP 5: Joint-change statistics.
+
+SELECT
+  universe,
+  COUNT(*) AS n_subfields,
+
+  ROUND(AVG(delta_kci), 5)
+    AS mean_delta_kci,
+
+  ROUND(AVG(delta_sfr), 5)
+    AS mean_delta_sfr,
+
+  COUNTIF(delta_kci > 0)
+    AS n_kci_increased,
+
+  COUNTIF(delta_sfr < 0)
+    AS n_sfr_decreased,
+
+  COUNTIF(
+    delta_kci > 0
+    AND delta_sfr < 0
+  ) AS n_both,
+
+  ROUND(
+    100 * COUNTIF(
+      delta_kci > 0
+      AND delta_sfr < 0
+    ) / COUNT(*), 1
+  ) AS pct_both,
+
+  ROUND(
+    CORR(delta_kci, delta_sfr), 4
+  ) AS corr_changes,
+
+  ROUND(
+    COVAR_SAMP(delta_kci, delta_sfr)
+    / NULLIF(VAR_SAMP(delta_kci), 0),
+    4
+  ) AS slope_sfr_on_kci
+
+FROM `aiwriting-488923.schcom.kci_sfr_paired_changes`
+GROUP BY universe
+ORDER BY universe;
+
+
+
+
+-- ============================================================
+-- FIGURE 3: NONOVERLAPPING KCI-SFR VALIDATION
+-- Stage 1: Disjoint paper samples
+-- 20 KCI papers + 20 SFR papers
+-- 20 references per paper
+-- 10 repetitions
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.kci_sfr_split_edges`
+CLUSTER BY universe, pub_year, subfield_id AS
+
+WITH eligible AS (
+  SELECT
+    universe,
+    pub_year,
+    subfield_id,
+    work_id
+  FROM `aiwriting-488923.schcom.sfr26_verified_papers`
+  WHERE n_verified_refs >= 20
+),
+
+ranked AS (
+  SELECT
+    repetition,
+    e.*,
+    ROW_NUMBER() OVER (
+      PARTITION BY
+        repetition, universe, pub_year, subfield_id
+      ORDER BY
+        FARM_FINGERPRINT(CONCAT(
+          work_id, '|kci_sfr_split_v1|',
+          CAST(repetition AS STRING)
+        )),
+        work_id
+    ) AS rn
+  FROM eligible e
+  CROSS JOIN UNNEST(GENERATE_ARRAY(1,10))
+    AS repetition
+),
+
+selected AS (
+  SELECT
+    repetition,
+    universe,
+    pub_year,
+    subfield_id,
+    work_id,
+    IF(rn <= 20, 'KCI', 'SFR') AS measure
+  FROM ranked
+  WHERE rn <= 40
+),
+
+ranked_refs AS (
+  SELECT
+    s.repetition,
+    s.universe,
+    s.pub_year,
+    s.subfield_id,
+    s.work_id,
+    s.measure,
+    e.cited_field_id,
+    e.cited_work_id,
+
+    ROW_NUMBER() OVER (
+      PARTITION BY
+        s.repetition,
+        s.universe,
+        s.pub_year,
+        s.work_id
+      ORDER BY
+        FARM_FINGERPRINT(CONCAT(
+          e.cited_work_id, '|kci_sfr_split_ref_v1|',
+          CAST(s.repetition AS STRING)
+        )),
+        e.cited_work_id
+    ) AS ref_rank
+
+  FROM selected s
+  JOIN `aiwriting-488923.schcom.sfr26_candidate_edges` e
+    USING (universe, pub_year, subfield_id, work_id)
+)
+
+SELECT
+  repetition,
+  universe,
+  pub_year,
+  subfield_id,
+  work_id,
+  measure,
+  cited_field_id,
+  cited_work_id
+FROM ranked_refs
+WHERE ref_rank <= 20;
+
+-- Verify exact sample sizes and disjointness.
+
+WITH cell AS (
+  SELECT
+    repetition,
+    universe,
+    pub_year,
+    subfield_id,
+    measure,
+    COUNT(DISTINCT work_id) AS n_papers,
+    COUNT(*) AS n_edges
+  FROM `aiwriting-488923.schcom.kci_sfr_split_edges`
+  GROUP BY 1,2,3,4,5
+),
+
+overlap AS (
+  SELECT
+    repetition,
+    universe,
+    pub_year,
+    subfield_id,
+    work_id,
+    COUNT(DISTINCT measure) AS n_measures
+  FROM `aiwriting-488923.schcom.kci_sfr_split_edges`
+  GROUP BY 1,2,3,4,5
+)
+
+SELECT
+  (SELECT COUNT(*) FROM cell) AS n_measure_cells,
+  (SELECT COUNTIF(
+    n_papers != 20 OR n_edges != 400
+  ) FROM cell) AS n_invalid_cells,
+  (SELECT COUNTIF(n_measures > 1)
+   FROM overlap) AS n_overlapping_papers;
+
+
+
+
+
+
+-- ============================================================
+-- EXACT HYPERGEOMETRIC LOOKUP FOR SPLIT-SAMPLE KCI
+-- N = 400 total citation slots
+-- n = 20 references per paper
+--
+-- field_count = number of citations to a field
+-- draw_count  = number of citations to that field
+--               within one paper
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.kci_split_hypergeom_lookup`
+AS
+
+WITH log_factorials AS (
+  SELECT
+    num,
+    SUM(
+      IF(num > 0, LN(num), 0.0)
+    ) OVER (
+      ORDER BY num
+      ROWS BETWEEN UNBOUNDED PRECEDING
+      AND CURRENT ROW
+    ) AS log_fact
+  FROM UNNEST(GENERATE_ARRAY(0, 400)) AS num
+),
+
+valid_combinations AS (
+  SELECT
+    field_count,
+    draw_count
+  FROM UNNEST(
+    GENERATE_ARRAY(1, 400)
+  ) AS field_count
+  CROSS JOIN UNNEST(
+    GENERATE_ARRAY(1, 20)
+  ) AS draw_count
+  WHERE draw_count <= field_count
+    AND 20 - draw_count <= 400 - field_count
+),
+
+probabilities AS (
+  SELECT
+    v.field_count,
+    v.draw_count,
+
+    EXP(
+      -- log C(field_count, draw_count)
+      a.log_fact
+      - b.log_fact
+      - c.log_fact
+
+      -- log C(400-field_count, 20-draw_count)
+      + d.log_fact
+      - e.log_fact
+      - f.log_fact
+
+      -- subtract log C(400,20)
+      - g.log_fact
+      + h.log_fact
+      + i.log_fact
+    ) AS probability
+
+  FROM valid_combinations v
+
+  JOIN log_factorials a
+    ON a.num = v.field_count
+
+  JOIN log_factorials b
+    ON b.num = v.draw_count
+
+  JOIN log_factorials c
+    ON c.num = v.field_count - v.draw_count
+
+  JOIN log_factorials d
+    ON d.num = 400 - v.field_count
+
+  JOIN log_factorials e
+    ON e.num = 20 - v.draw_count
+
+  JOIN log_factorials f
+    ON f.num = 380 - v.field_count + v.draw_count
+
+  JOIN log_factorials g
+    ON g.num = 400
+
+  JOIN log_factorials h
+    ON h.num = 20
+
+  JOIN log_factorials i
+    ON i.num = 380
+)
+
+SELECT
+  field_count,
+
+  -SUM(
+    probability
+    * (draw_count / 20.0)
+    * LN(draw_count / 20.0)
+  ) AS expected_entropy_contribution
+
+FROM probabilities
+GROUP BY field_count;
+
+
+
+
+-- ============================================================
+-- SPLIT-SAMPLE EXACT-NULL KCI
+-- Uses precomputed hypergeometric lookup
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.split_kci_results`
+CLUSTER BY universe, pub_year AS
+
+WITH field_totals AS (
+  SELECT
+    repetition,
+    universe,
+    pub_year,
+    subfield_id,
+    cited_field_id,
+    SUM(n_refs) AS K
+  FROM `aiwriting-488923.schcom.split_kci_field_counts`
+  GROUP BY 1,2,3,4,5
+),
+
+observed AS (
+  SELECT
+    repetition,
+    universe,
+    pub_year,
+    subfield_id,
+
+    -SUM(
+      (n_refs/20.0)
+      * LN(n_refs/20.0)
+    ) / 20.0 AS observed_within_entropy
+
+  FROM `aiwriting-488923.schcom.split_kci_field_counts`
+  GROUP BY 1,2,3,4
+),
+
+expected AS (
+  SELECT
+    f.repetition,
+    f.universe,
+    f.pub_year,
+    f.subfield_id,
+
+    SUM(l.expected_entropy_contribution)
+      AS expected_within_entropy
+
+  FROM field_totals f
+
+  JOIN `aiwriting-488923.schcom.kci_split_hypergeom_lookup` l
+    ON f.K = l.field_count
+
+  GROUP BY 1,2,3,4
+)
+
+SELECT
+  o.repetition,
+  o.universe,
+  o.pub_year,
+  o.subfield_id,
+
+  o.observed_within_entropy,
+  e.expected_within_entropy,
+
+  e.expected_within_entropy
+    - o.observed_within_entropy
+    AS excess_kci
+
+FROM observed o
+JOIN expected e
+  USING (
+    repetition,
+    universe,
+    pub_year,
+    subfield_id
+  );
+
+
+
+
+SELECT
+  universe,
+  COUNT(*) AS n_rows,
+  COUNTIF(excess_kci IS NULL) AS n_missing,
+  MIN(excess_kci) AS min_excess_kci,
+  MAX(excess_kci) AS max_excess_kci,
+  AVG(excess_kci) AS mean_excess_kci
+FROM `aiwriting-488923.schcom.split_kci_results`
+GROUP BY universe
+ORDER BY universe;
+
+
+
+-- ============================================================
+-- FIGURE 3: SPLIT-SAMPLE VALIDATION
+-- Calculate SFR and join to independently measured KCI
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.split_sfr_results`
+CLUSTER BY universe, pub_year AS
+
+WITH paper_field AS (
+  SELECT
+    repetition, universe, pub_year, subfield_id,
+    cited_field_id, work_id,
+    COUNT(*) AS r
+  FROM `aiwriting-488923.schcom.kci_sfr_split_edges`
+  WHERE measure = 'SFR'
+  GROUP BY 1,2,3,4,5,6
+),
+
+subfield_field AS (
+  SELECT
+    repetition, universe, pub_year, subfield_id,
+    cited_field_id,
+    SUM(r) AS R_sf,
+    SUM(r*r) AS sum_r2
+  FROM paper_field
+  GROUP BY 1,2,3,4,5
+),
+
+work_field AS (
+  SELECT
+    repetition, universe, pub_year, cited_field_id,
+    cited_work_id,
+    COUNT(*) AS d
+  FROM `aiwriting-488923.schcom.kci_sfr_split_edges`
+  WHERE measure = 'SFR'
+  GROUP BY 1,2,3,4,5
+),
+
+field_null AS (
+  SELECT
+    repetition, universe, pub_year, cited_field_id,
+    SAFE_DIVIDE(
+      SUM(d*(d-1)),
+      SUM(d)*(SUM(d)-1)
+    ) AS q_f
+  FROM work_field
+  GROUP BY 1,2,3,4
+),
+
+expected AS (
+  SELECT
+    s.repetition, s.universe, s.pub_year, s.subfield_id,
+    SUM(
+      (s.R_sf*s.R_sf-s.sum_r2)/2
+      * COALESCE(f.q_f,0)
+    ) AS expected_pairs
+  FROM subfield_field s
+  JOIN field_null f
+    USING (repetition,universe,pub_year,cited_field_id)
+  GROUP BY 1,2,3,4
+),
+
+observed_degrees AS (
+  SELECT
+    repetition, universe, pub_year, subfield_id,
+    cited_work_id,
+    COUNT(*) AS d
+  FROM `aiwriting-488923.schcom.kci_sfr_split_edges`
+  WHERE measure = 'SFR'
+  GROUP BY 1,2,3,4,5
+),
+
+observed AS (
+  SELECT
+    repetition, universe, pub_year, subfield_id,
+    SUM(d*(d-1)/2) AS observed_pairs
+  FROM observed_degrees
+  GROUP BY 1,2,3,4
+)
+
+SELECT
+  o.repetition,
+  o.universe,
+  o.pub_year,
+  o.subfield_id,
+  o.observed_pairs / 190.0 AS observed_overlap,
+  e.expected_pairs / 190.0 AS expected_overlap,
+  (o.observed_pairs-e.expected_pairs)/190.0
+    AS sfr_excess
+FROM observed o
+JOIN expected e
+  USING (repetition,universe,pub_year,subfield_id);
+
+-- Join independently measured KCI and SFR.
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.kci_sfr_split_panel`
+CLUSTER BY universe, pub_year AS
+
+SELECT
+  k.repetition,
+  k.universe,
+  k.pub_year,
+  k.subfield_id,
+  k.excess_kci,
+  s.sfr_excess,
+  s.observed_overlap,
+  s.expected_overlap
+FROM `aiwriting-488923.schcom.split_kci_results` k
+JOIN `aiwriting-488923.schcom.split_sfr_results` s
+  USING (repetition,universe,pub_year,subfield_id);
+
+-- Validate final split-sample panel.
+
+SELECT
+  universe,
+  COUNT(*) AS n_rows,
+  COUNT(DISTINCT repetition) AS n_repetitions,
+  COUNT(DISTINCT subfield_id) AS n_subfields,
+  COUNT(DISTINCT pub_year) AS n_years,
+  COUNTIF(excess_kci IS NULL OR sfr_excess IS NULL)
+    AS n_missing,
+  ROUND(AVG(excess_kci),5) AS mean_kci,
+  ROUND(AVG(sfr_excess),5) AS mean_sfr
+FROM `aiwriting-488923.schcom.kci_sfr_split_panel`
+GROUP BY universe
+ORDER BY universe;
+
+
+
+-- ============================================================
+-- FIGURE 3: POPULATION-WIDE CITATION OPPORTUNITY
+-- STAGE A: FULL POPULATION CONCENTRATION
+--
+-- WARNING:
+-- This can be a large BigQuery job.
+-- Check estimated bytes processed before execution.
+--
+-- Source: reference_edges + paper_metrics
+-- Years: 2000-2025
+-- ============================================================
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.sfr26_population_field_null`
+CLUSTER BY universe, pub_year, cited_field_id AS
+
+WITH eligible_citing AS (
+  SELECT
+    p.work_id,
+    p.pub_year,
+    COALESCE(p.is_cwts_core, FALSE)
+      AS is_cwts_core,
+    (
+      COALESCE(p.is_cwts_core, FALSE)
+      AND COALESCE(sp.in_panel_26, FALSE)
+    ) AS in_fixed26
+  FROM `aiwriting-488923.schcom.paper_metrics` p
+  LEFT JOIN `aiwriting-488923.schcom.source_panel` sp
+    ON p.source_id = sp.source_id
+  WHERE p.pub_year BETWEEN 2000 AND 2025
+    AND p.subfield_id IS NOT NULL
+),
+
+population_edges AS (
+  SELECT
+    p.pub_year,
+    p.work_id,
+    r.cited_work_id,
+    p.is_cwts_core,
+    p.in_fixed26
+  FROM `aiwriting-488923.schcom.reference_edges` r
+  JOIN eligible_citing p
+    ON r.work_id = p.work_id
+   AND r.pub_year = p.pub_year
+  WHERE r.pub_year BETWEEN 2000 AND 2025
+    AND r.cited_work_id IS NOT NULL
+),
+
+classified AS (
+  SELECT DISTINCT
+    e.pub_year,
+    e.work_id,
+    e.cited_work_id,
+    l.cited_field_id,
+    e.is_cwts_core,
+    e.in_fixed26
+  FROM population_edges e
+  JOIN `aiwriting-488923.schcom.cited_work_lookup` l
+    ON e.cited_work_id = l.cited_work_id
+  WHERE l.cited_field_id IS NOT NULL
+),
+
+expanded AS (
+  SELECT
+    universe,
+    pub_year,
+    cited_field_id,
+    cited_work_id
+  FROM classified c
+  CROSS JOIN UNNEST(
+    ARRAY_CONCAT(
+      ['All'],
+      IF(c.is_cwts_core, ['CWTS_Core'], []),
+      IF(
+        c.in_fixed26,
+        ['CWTS_Core_Fixed26'],
+        []
+      )
+    )
+  ) AS universe
+),
+
+work_degrees AS (
+  SELECT
+    universe,
+    pub_year,
+    cited_field_id,
+    cited_work_id,
+    COUNT(*) AS d
+  FROM expanded
+  GROUP BY 1,2,3,4
+)
+
+SELECT
+  universe,
+  pub_year,
+  cited_field_id,
+
+  SUM(d) AS n_reference_edges,
+  COUNT(*) AS n_distinct_cited_works,
+  COUNTIF(d >= 2) AS n_reused_works,
+
+  SUM(CAST(d AS FLOAT64) * (d - 1))
+    AS same_work_ordered_pairs,
+
+  SAFE_DIVIDE(
+    SUM(CAST(d AS FLOAT64) * (d - 1)),
+    CAST(SUM(d) AS FLOAT64)
+      * (SUM(d) - 1)
+  ) AS q_population
+
+FROM work_degrees
+GROUP BY 1,2,3;
+
+-- ============================================================
+-- VALIDATION SUMMARY
+-- ============================================================
+
+SELECT
+  universe,
+  pub_year,
+  COUNT(*) AS n_cited_fields,
+  SUM(n_reference_edges) AS n_reference_edges,
+  SUM(n_distinct_cited_works)
+    AS n_distinct_cited_works,
+  SUM(n_reused_works) AS n_reused_works,
+
+  SAFE_DIVIDE(
+    SUM(same_work_ordered_pairs),
+    SUM(
+      CAST(n_reference_edges AS FLOAT64)
+      * (n_reference_edges - 1)
+    )
+  ) AS weighted_field_concentration
+
+FROM `aiwriting-488923.schcom.sfr26_population_field_null`
+GROUP BY universe, pub_year
+ORDER BY universe, pub_year;
+
+
+
+
+-- ============================================================
+-- FIGURE 3: POPULATION-NULL SFR ROBUSTNESS
+-- Stage B: Apply population-wide citation concentration
+--
+-- Uses existing candidate references and SFR results.
+-- Same focal papers, same reference selection, same O.
+-- ============================================================
+
+-- STEP 1: Reconstruct the original 40-paper samples.
+
+CREATE TEMP TABLE selected_papers AS
+WITH eligible AS (
+  SELECT
+    universe, pub_year, subfield_id, work_id
+  FROM `aiwriting-488923.schcom.sfr26_verified_papers`
+  WHERE n_verified_refs >= 20
+),
+ranked AS (
+  SELECT
+    repetition,
+    e.*,
+    ROW_NUMBER() OVER (
+      PARTITION BY
+        repetition, universe, pub_year, subfield_id
+      ORDER BY
+        FARM_FINGERPRINT(CONCAT(
+          work_id, '|sfr26_paper_v1|',
+          CAST(repetition AS STRING)
+        )),
+        work_id
+    ) AS rn
+  FROM eligible e
+  CROSS JOIN UNNEST(GENERATE_ARRAY(1,10))
+    AS repetition
+)
+SELECT
+  repetition, universe, pub_year, subfield_id, work_id
+FROM ranked
+WHERE rn <= 40;
+
+-- STEP 2: Reconstruct the original 20-reference samples.
+
+CREATE TEMP TABLE sampled_edges AS
+WITH ranked AS (
+  SELECT
+    p.repetition,
+    e.universe,
+    e.pub_year,
+    e.subfield_id,
+    e.work_id,
+    e.cited_field_id,
+    e.cited_work_id,
+    ROW_NUMBER() OVER (
+      PARTITION BY
+        p.repetition, e.universe, e.pub_year, e.work_id
+      ORDER BY
+        FARM_FINGERPRINT(CONCAT(
+          e.cited_work_id, '|sfr26_ref_v1|',
+          CAST(p.repetition AS STRING)
+        )),
+        e.cited_work_id
+    ) AS rn
+  FROM selected_papers p
+  JOIN `aiwriting-488923.schcom.sfr26_candidate_edges` e
+    USING (universe, pub_year, subfield_id, work_id)
+)
+SELECT
+  repetition, universe, pub_year, subfield_id,
+  work_id, cited_field_id, cited_work_id
+FROM ranked
+WHERE rn <= 20;
+
+-- STEP 3: Verify exact reconstruction.
+
+ASSERT (
+  SELECT COUNT(*) = 132912000
+  FROM sampled_edges
+) AS 'Sample reconstruction has incorrect edge count';
+
+ASSERT (
+  SELECT COUNT(*) = 166140
+  FROM (
+    SELECT
+      repetition, universe, pub_year, subfield_id,
+      COUNT(DISTINCT work_id) AS n_papers,
+      COUNT(*) AS n_edges
+    FROM sampled_edges
+    GROUP BY 1,2,3,4
+    HAVING n_papers = 40 AND n_edges = 800
+  )
+) AS 'Sample reconstruction has unbalanced cells';
+
+-- STEP 4: Paper-specific cited-field counts.
+
+CREATE TEMP TABLE paper_field AS
+SELECT
+  repetition,
+  universe,
+  pub_year,
+  subfield_id,
+  cited_field_id,
+  work_id,
+  COUNT(*) AS r
+FROM sampled_edges
+GROUP BY 1,2,3,4,5,6;
+
+-- STEP 5: Number of cross-paper citation-slot pairs
+-- within each citing subfield and cited field.
+
+CREATE TEMP TABLE slot_pairs AS
+SELECT
+  repetition,
+  universe,
+  pub_year,
+  subfield_id,
+  cited_field_id,
+  (
+    POW(SUM(r), 2) - SUM(POW(r, 2))
+  ) / 2.0 AS L_sf
+FROM paper_field
+GROUP BY 1,2,3,4,5;
+
+-- STEP 6: Apply population-wide field probabilities.
+
+CREATE TEMP TABLE population_expected AS
+SELECT
+  s.repetition,
+  s.universe,
+  s.pub_year,
+  s.subfield_id,
+  SUM(s.L_sf * p.q_population)
+    AS expected_pairs_population
+FROM slot_pairs s
+JOIN
+  `aiwriting-488923.schcom.sfr26_population_field_null` p
+USING (universe, pub_year, cited_field_id)
+GROUP BY 1,2,3,4;
+
+-- STEP 7: Save population-null results alongside
+-- the original sample-null results.
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.sfr26_population_null_results`
+CLUSTER BY universe, pub_year, subfield_id AS
+
+SELECT
+  o.repetition,
+  o.universe,
+  o.pub_year,
+  o.subfield_id,
+
+  o.observed_pairs,
+  o.expected_pairs AS expected_pairs_sample,
+  p.expected_pairs_population,
+
+  o.observed_overlap,
+
+  o.expected_overlap AS expected_overlap_sample,
+
+  p.expected_pairs_population / 780.0
+    AS expected_overlap_population,
+
+  o.sfr_excess AS sfr_sample_null,
+
+  (
+    o.observed_pairs - p.expected_pairs_population
+  ) / 780.0 AS sfr_population_null,
+
+  SAFE_DIVIDE(
+    o.observed_pairs,
+    p.expected_pairs_population
+  ) AS ratio_population_null
+
+FROM `aiwriting-488923.schcom.sfr26_results` o
+JOIN population_expected p
+  USING (repetition, universe, pub_year, subfield_id);
+
+-- STEP 8: Strict reconciliation checks.
+
+ASSERT (
+  SELECT COUNT(*) = 166140
+  FROM `aiwriting-488923.schcom.sfr26_population_null_results`
+) AS 'Missing or duplicated population-null cells';
+
+ASSERT (
+  SELECT COUNTIF(
+    ABS(
+      sfr_sample_null -
+      (observed_overlap - expected_overlap_sample)
+    ) > 1e-9
+  ) = 0
+  FROM `aiwriting-488923.schcom.sfr26_population_null_results`
+) AS 'Original SFR reconciliation failed';
+
+-- STEP 9: Annual summary.
+
+CREATE OR REPLACE TABLE
+  `aiwriting-488923.schcom.sfr26_population_null_annual`
+AS
+WITH repetition_year AS (
+  SELECT
+    universe,
+    pub_year,
+    repetition,
+    AVG(observed_overlap) AS observed,
+    AVG(expected_overlap_sample) AS expected_sample,
+    AVG(expected_overlap_population) AS expected_population,
+    AVG(sfr_sample_null) AS sfr_sample,
+    AVG(sfr_population_null) AS sfr_population
+  FROM `aiwriting-488923.schcom.sfr26_population_null_results`
+  GROUP BY 1,2,3
+)
+SELECT
+  universe,
+  pub_year,
+  AVG(observed) AS observed,
+  AVG(expected_sample) AS expected_sample,
+  AVG(expected_population) AS expected_population,
+  AVG(sfr_sample) AS sfr_sample,
+  AVG(sfr_population) AS sfr_population,
+  STDDEV_SAMP(sfr_population) AS sampling_sd_population
+FROM repetition_year
+GROUP BY 1,2;
+
+-- STEP 10: Report benchmark years.
+
+SELECT
+  universe,
+  pub_year,
+  ROUND(observed, 6) AS observed,
+  ROUND(expected_sample, 6) AS expected_sample,
+  ROUND(expected_population, 6) AS expected_population,
+  ROUND(sfr_sample, 6) AS sfr_sample,
+  ROUND(sfr_population, 6) AS sfr_population
+FROM `aiwriting-488923.schcom.sfr26_population_null_annual`
+WHERE pub_year IN (2000, 2012, 2025)
+ORDER BY universe, pub_year;
+
+
+
+
+WITH endpoints AS (
+  SELECT
+    universe,
+    MAX(IF(pub_year = 2000, sfr_sample, NULL))
+      AS sample_2000,
+    MAX(IF(pub_year = 2025, sfr_sample, NULL))
+      AS sample_2025,
+    MAX(IF(pub_year = 2000, sfr_population, NULL))
+      AS population_2000,
+    MAX(IF(pub_year = 2025, sfr_population, NULL))
+      AS population_2025
+  FROM `aiwriting-488923.schcom.sfr26_population_null_annual`
+  GROUP BY universe
+)
+SELECT
+  universe,
+
+  ROUND(sample_2025 - sample_2000, 6)
+    AS sample_null_change,
+
+  ROUND(population_2025 - population_2000, 6)
+    AS population_null_change,
+
+  ROUND(
+    100 * SAFE_DIVIDE(
+      sample_2025 - sample_2000,
+      sample_2000
+    ), 2
+  ) AS sample_null_pct_change,
+
+  ROUND(
+    100 * SAFE_DIVIDE(
+      population_2025 - population_2000,
+      population_2000
+    ), 2
+  ) AS population_null_pct_change
+
+FROM endpoints
+ORDER BY universe;
+
+
